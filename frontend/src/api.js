@@ -15,6 +15,17 @@ export const API_BASE =
 
 export const API_CONFIGURED = Boolean(API_BASE)
 
+// Where "report a problem" links go. A public issue form whose template asks
+// people to describe a wrong finding rather than paste code, because the code
+// in question may be someone's private work. Set VITE_FEEDBACK_URL to point
+// elsewhere, or to "off" to hide the links. Unset or empty uses the default,
+// because a build tool passing an empty value should not silently remove them.
+const feedback = (import.meta.env.VITE_FEEDBACK_URL || '').trim()
+export const FEEDBACK_URL =
+  feedback === 'off'
+    ? ''
+    : feedback || 'https://github.com/imluffy000/CodeArmor/issues/new?template=finding-feedback.yml'
+
 const DEFAULT_TIMEOUT_MS = 30000
 // A review runs six model calls, and a sleeping free-tier instance has to wake
 // up first, so these two get a much longer leash.

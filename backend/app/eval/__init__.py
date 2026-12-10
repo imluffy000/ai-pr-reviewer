@@ -8,17 +8,19 @@ change on vibes.
 Two tiers, because they have very different costs:
 
 **Offline** (`python -m app.eval.run`) needs no model call and no credits, so
-it runs in CI on every push. It scores the deterministic half of the pipeline,
-which is most of what breaks: JSON parsing, finding validation, severity
-normalisation, cross-agent deduplication, the integration fact extractors, the
-merge gate, and whether a partial or failed review can ever be reported as
-clean.
+it runs in CI on every push. It scores the deterministic half of the pipeline
+(JSON parsing, finding validation, severity normalisation, deduplication, the
+integration fact extractors, the merge gate, diff budgeting, prompt assembly),
+validates the labelled fixture set, and drives the whole live harness with
+scripted models so the grading code is proven before a paid run.
 
-**Live** (`python -m app.eval.run --live`) calls the real model against frozen
-diffs and scores agent precision and recall, schema-validity rate, and
-resistance to prompt injection. It costs credits, so it is opt-in and run by
-hand when a prompt or model changes.
+**Live** (`python -m app.eval.run --live`) runs the real review pipeline - all
+six specialist agents, the summary fan-in and the merge gate - over every
+fixture and scores findings and verdicts against the labels. `--compare` adds
+a single-model, single-prompt baseline over the same fixtures. A live run
+writes a JSON and a markdown scorecard and fails when a release threshold in
+`thresholds.json` fails. It costs credits, so it is opt-in.
 
-Both write a scorecard and compare it against `baseline.json`. A regression
-fails the run.
+See README.md in this directory for how to run each tier and what every
+metric means.
 """

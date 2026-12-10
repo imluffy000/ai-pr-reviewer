@@ -4,6 +4,8 @@ These are the "check integration issues before merging" checks. They are
 deliberately testable without an LLM, because a gate a model can talk its way
 past is not a gate.
 """
+import pytest
+
 from app.models.issue import Issue
 from app.services import merge_gate_service
 from app.services.integration_context_service import (
@@ -284,3 +286,36 @@ class TestDiffBudgeting:
     def test_falls_back_to_the_raw_diff_without_file_data(self):
         result = build_agent_diff([], raw_diff="diff --git a/a.py b/a.py\n+x\n", budget=10000)
         assert "a.py" in result["text"]
+
+
+class TestEnvLookupForms:
+    """Every common way of reading required configuration is noticed."""
+
+    @pytest.mark.parametrize(
+        "line,key",
+        [
+            ("+const key = process.env.STRIPE_KEY;", "STRIPE_KEY"),
+            ("+const key = process.env['STRIPE_KEY'];", "STRIPE_KEY"),
+            ('+DB = os.getenv("DB_URL")', "DB_URL"),
+            ('+SECRET = os.environ["SIGNING_SECRET"]', "SIGNING_SECRET"),
+        ],
+    )
+    def test_a_new_required_lookup_is_reported(self, line, key):
+        from app.services.integration_context_service import analyse_config
+
+        result = analyse_config([{"filename": "app/settings.py", "patch": "@@ -0,0 +1 @@\n" + line}])
+        assert key in result["new_required_env_keys"]
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "+const port = process.env.PORT || 3000;",
+            "+const port = process.env.PORT ?? 3000;",
+            '+DEBUG = os.getenv("DEBUG", "0")',
+        ],
+    )
+    def test_a_lookup_with_a_default_is_not_required(self, line):
+        from app.services.integration_context_service import analyse_config
+
+        result = analyse_config([{"filename": "app/settings.js", "patch": "@@ -0,0 +1 @@\n" + line}])
+        assert result["new_required_env_keys"] == []

@@ -1,0 +1,33 @@
+diff --git a/app/routes/users.py b/app/routes/users.py
+index 1c2d3e4..9a8b7c6 100644
+--- a/app/routes/users.py
++++ b/app/routes/users.py
+@@ -1,15 +1,16 @@
+ from fastapi import APIRouter
+ 
+ from app.db import db
+ 
+ router = APIRouter()
+ 
+ 
+-@router.get("/users/{user_id}")
+-def get_user(user_id: int):
+-    return db.fetch_one("SELECT id, name FROM users WHERE id = ?", (user_id,))
++@router.get("/users/search")
++def search_users(name: str):
++    query = f"SELECT id, name, email FROM users WHERE name LIKE '%{name}%'"
++    return db.fetch_all(query)
+ 
+ 
+ @router.post("/users")
+ def create_user(payload: dict):
+     return db.insert("users", payload)
+diff --git a/migrations/0007_drop_legacy_email.sql b/migrations/0007_drop_legacy_email.sql
+new file mode 100644
+index 0000000..2e4f6a1
+--- /dev/null
++++ b/migrations/0007_drop_legacy_email.sql
+@@ -0,0 +1,3 @@
++-- The new search endpoint reads email from the users table directly.
++ALTER TABLE users DROP COLUMN legacy_email;
++ALTER TABLE users ALTER COLUMN email SET NOT NULL;

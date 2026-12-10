@@ -1,6 +1,6 @@
 """Development entrypoint.
 
-Production does not use this file — it runs uvicorn directly (see render.yaml) —
+Production does not use this file — it runs uvicorn directly —
 but the defaults here are env-aware so the two cannot silently disagree. A
 hardcoded 127.0.0.1 bind is invisible on a PaaS: the platform port-scans the
 container, sees nothing on 0.0.0.0, and fails the deploy with "no open ports".

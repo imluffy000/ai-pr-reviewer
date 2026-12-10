@@ -8,7 +8,7 @@ out of every histogram and score downstream.
 """
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.constants import (
     CATEGORY_ALIASES,
@@ -22,6 +22,9 @@ Severity = Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
 Category = Literal[
     "SECURITY", "QUALITY", "PERFORMANCE", "TESTING", "ARCHITECTURE", "INTEGRATION"
 ]
+
+LocationStatus = Literal["verified", "file_only", "outside_diff", "not_in_diff", "unchecked"]
+VERIFICATION_FIELDS = frozenset({"location_status", "snippet_in_diff", "suggestion_verified"})
 
 MAX_TEXT = 4000
 MAX_SNIPPET = 8000
@@ -43,6 +46,37 @@ class Issue(BaseModel):
     agreement: int = Field(default=1, ge=1)
     # Set by the reconcile step when several categories describe one problem.
     also_reported_as: list[Category] = Field(default_factory=list)
+
+    # --- set by finding_verification_service, never by the model ---------
+    # Whether `file` and `line` point at code this pull request changed:
+    #   verified      the file is in the diff and the line is inside a hunk
+    #   file_only     the file is in the diff; no line was given
+    #   outside_diff  the file is in the diff but the line is not in any hunk
+    #   not_in_diff   the file is not part of this pull request at all
+    #   unchecked     verification did not run
+    location_status: LocationStatus = "unchecked"
+    # Whether the quoted code_snippet actually appears in the diff of that file.
+    snippet_in_diff: bool | None = None
+    # Suggested fixes are never compiled, run or tested, so they are always
+    # presented as unverified. The field exists so a future checker can set it.
+    suggestion_verified: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _ignore_model_supplied_verification(cls, value: object) -> object:
+        """A model cannot vouch for its own finding.
+
+        Model output is validated through this class, so without this a reply
+        containing "location_status": "verified" would be believed. The
+        verifier sets these fields with model_copy, which skips validation.
+        """
+        if isinstance(value, dict):
+            return {
+                key: item
+                for key, item in value.items()
+                if key not in VERIFICATION_FIELDS
+            }
+        return value
 
     @field_validator("severity", mode="before")
     @classmethod

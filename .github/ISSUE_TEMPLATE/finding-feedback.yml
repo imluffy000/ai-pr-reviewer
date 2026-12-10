@@ -1,0 +1,52 @@
+name: Review feedback
+description: A finding that was wrong, a problem that was missed, or a verdict that misled you.
+title: "[feedback] "
+labels: ["feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you - this is how the reviewers get better.
+
+        **This form is public.** Describe the problem in words. Do not paste code
+        from a repository that is not public, and never paste tokens or secrets.
+        For a security problem, use private vulnerability reporting instead
+        (see SECURITY.md).
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What went wrong?
+      options:
+        - A finding was wrong (false alarm)
+        - A real problem was missed
+        - The verdict (blocked / caution / clear) was wrong
+        - A finding pointed at the wrong file or line
+        - A suggested fix was wrong
+        - Something else
+    validations:
+      required: true
+  - type: input
+    id: pr
+    attributes:
+      label: Public pull request URL (optional)
+      description: Only if the repository is public.
+      placeholder: https://github.com/owner/repo/pull/123
+  - type: textarea
+    id: details
+    attributes:
+      label: What happened, and what should have happened?
+      description: The finding's category and severity, and why it was wrong or what was missed.
+    validations:
+      required: true
+  - type: dropdown
+    id: keep
+    attributes:
+      label: Overall, would you keep this review's comments on your pull request?
+      options:
+        - Most of them
+        - Some of them
+        - None of them
+  - type: textarea
+    id: keep-delete
+    attributes:
+      label: Which comment would you keep, and which would you delete? (optional)

@@ -65,6 +65,9 @@ def build_files_with_issues(issues: list[Issue]) -> list[dict]:
                         "line": i.line,
                         "agreement": i.agreement,
                         "also_reported_as": i.also_reported_as,
+                        "location_status": i.location_status,
+                        "snippet_in_diff": i.snippet_in_diff,
+                        "suggestion_verified": i.suggestion_verified,
                     }
                     for i in file_issues
                 ],
@@ -122,8 +125,10 @@ def build_structured_review(
     coverage: dict | None = None,
     agent_errors: list[dict] | None = None,
     dropped_findings: int = 0,
+    verification: dict | None = None,
 ) -> dict:
     coverage = coverage or {}
+    agent_errors = agent_errors or []
     coverage_percent = coverage.get("coverage_percent", 100)
 
     stats = build_stats(issues, coverage_percent)
@@ -136,6 +141,10 @@ def build_structured_review(
     )
 
     return {
+        # "complete" only when every reviewer finished over the whole diff.
+        # Anything less is "partial", and the client must never render a
+        # partial review the way it renders a complete one.
+        "review_status": review_status(coverage, agent_errors),
         "summary": summary,
         "stats": stats,
         "files_with_issues": files_with_issues,
@@ -151,8 +160,16 @@ def build_structured_review(
         },
         # Surfaced rather than swallowed: a review missing its security pass must
         # not be presentable as a clean bill of health.
-        "agent_errors": agent_errors or [],
+        "agent_errors": agent_errors,
         "dropped_findings": dropped_findings,
+        "verification": verification or {},
         "github_error": None,
         "posted_to_github": False,
     }
+
+
+def review_status(coverage: dict | None, agent_errors: list[dict] | None) -> str:
+    coverage = coverage or {}
+    if coverage.get("truncated") or agent_errors:
+        return "partial"
+    return "complete"

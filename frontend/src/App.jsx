@@ -8,6 +8,7 @@ import ReviewHistory from './components/ReviewHistory'
 import Sidebar from './components/Sidebar'
 import { Banner, LoadingPanel } from './components/primitives'
 import { useAuth } from './context/AuthContext'
+import { FEEDBACK_URL } from './api'
 
 // Code-split: the landing page should not ship the review console, its
 // motion features or its markdown renderer before anyone has signed in.
@@ -62,6 +63,21 @@ export default function App() {
   // rather than as an empty list.
   const [repos, setRepos] = useState(null)
   const [expandRequest, setExpandRequest] = useState(null)
+
+  // Sample reports are loaded on demand, so the landing page does not ship
+  // them to visitors who never click.
+  const openSample = useCallback(async (kind) => {
+    const module =
+      kind === 'clean' ? await import('./samples/clean.json') : await import('./samples/blocked.json')
+    const report = module.default
+    setActiveReview({
+      sample: report,
+      repoFullName: report.repo_full_name,
+      prNumber: report.pr_number,
+      prTitle: report.pr_title,
+      postToGitHub: false,
+    })
+  }, [])
 
   // Stable, so RepoList can keep it in a ref without re-fetching.
   const handleRepos = useCallback((list) => setRepos(list), [])
@@ -150,7 +166,7 @@ export default function App() {
       ) : (
         <main className="page">
           {banners}
-          {onLanding && <Landing onLogin={login} />}
+          {onLanding && <Landing onLogin={login} onSample={openSample} />}
           {checkingSession && <SessionCheck />}
         </main>
       )}
@@ -165,7 +181,17 @@ export default function App() {
             ))}
           </nav>
         )}
-        <p className="footer__line">CodeArmor - automated analysis, not an approval</p>
+        <p className="footer__line">
+          CodeArmor - automated analysis, not an approval
+          {FEEDBACK_URL && (
+            <>
+              {' · '}
+              <a href={FEEDBACK_URL} target="_blank" rel="noreferrer">
+                Send feedback
+              </a>
+            </>
+          )}
+        </p>
       </footer>
     </div>
   )

@@ -1,0 +1,6 @@
+# Generated scorecards are not committed by default. Attach the reviewed
+# scorecard to the pull request that changes a prompt or model, or force-add
+# it with `git add -f` if it should live in the repository.
+*
+!.gitignore
+!README.md

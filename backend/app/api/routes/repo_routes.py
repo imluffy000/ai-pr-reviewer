@@ -5,10 +5,12 @@ import re
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
+from app.core import config
 from app.core.logging import audit, logger
 from app.core.timeutil import iso_utc
 from app.db.models import Repository, SyncJob, User
 from app.github import client as gh
+from app.services.access_policy import PRIVATE_REPOS_DISABLED
 from app.services.auth_service import get_current_user, get_user_github_token, require_csrf
 from app.services.sync_service import run_repo_sync, track_task
 
@@ -90,6 +92,9 @@ async def available_repos(
             "language": r.get("language"),
             "pushed_at": r.get("pushed_at"),
             "connected": r["full_name"] in connected,
+            # The pilot reviews public repositories only; the client greys out
+            # the rest instead of letting the connect call fail.
+            "eligible": config.ALLOW_PRIVATE_REPOS or not r["private"],
         }
         for r in repos
     ]
@@ -135,6 +140,10 @@ async def connect_repo(body: ConnectRepoRequest, user: User = Depends(get_curren
         )
     except gh.GitHubError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.safe_message)
+
+    if data.get("private") and not config.ALLOW_PRIVATE_REPOS:
+        audit("repo.private_refused", user_id=user.id)
+        raise HTTPException(status_code=403, detail=PRIVATE_REPOS_DISABLED)
 
     repo = Repository.create(
         user=user,
@@ -238,6 +247,9 @@ async def repo_pulls(
                 "user": p["user"]["login"] if p.get("user") else None,
                 "user_avatar": p["user"]["avatar_url"] if p.get("user") else None,
                 "head": p["head"]["ref"] if p.get("head") else None,
+                # Lets the client tell a saved review of an older commit apart
+                # from a review of what the pull request contains now.
+                "head_sha": p["head"].get("sha") if p.get("head") else None,
                 "base": p["base"]["ref"] if p.get("base") else None,
                 "created_at": p.get("created_at"),
                 "updated_at": p.get("updated_at"),

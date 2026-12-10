@@ -10,7 +10,10 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
-load_dotenv(dotenv_path=BACKEND_DIR / ".env")
+# The test suite sets CODEARMOR_SKIP_DOTENV so a developer's .env can never
+# point the tests at a real database: the fixtures delete every row.
+if os.getenv("CODEARMOR_SKIP_DOTENV") != "1":
+    load_dotenv(dotenv_path=BACKEND_DIR / ".env")
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -104,7 +107,25 @@ CHAT_RATE_LIMIT_PER_HOUR = int(os.getenv("CHAT_RATE_LIMIT_PER_HOUR", "60"))
 
 # Posting a review back to GitHub writes to the user's repository, so it is
 # opt-in per request and never submits an APPROVE verdict on the user's behalf.
+# When off, the UI offers "Copy report" instead and the publish route refuses.
 ALLOW_GITHUB_POSTING = _env_bool("ALLOW_GITHUB_POSTING", True)
+
+# --- Access scope ---
+# The pilot reviews public repositories only. Connecting a private repository
+# is refused unless this is turned on, which should wait for the per-repository
+# GitHub App (see docs/security.md): the classic `repo` OAuth scope grants
+# write access to every repository the user can reach.
+ALLOW_PRIVATE_REPOS = _env_bool("ALLOW_PRIVATE_REPOS", False)
+
+# --- Spend controls ---
+# Rolling 24-hour LLM spend caps, counted over every review attempt including
+# failed and abandoned ones. A running review reserves REVIEW_COST_CEILING_USD
+# until it finishes, so concurrent starts cannot overshoot the cap. 0 disables
+# a cap. REVIEWS_PAUSED is the kill switch: it stops new reviews and chat
+# immediately (after a restart) without touching stored results.
+USER_DAILY_SPEND_LIMIT_USD = float(os.getenv("USER_DAILY_SPEND_LIMIT_USD", "1.00"))
+TOTAL_DAILY_SPEND_LIMIT_USD = float(os.getenv("TOTAL_DAILY_SPEND_LIMIT_USD", "10.00"))
+REVIEWS_PAUSED = _env_bool("REVIEWS_PAUSED", False)
 
 
 class ConfigError(RuntimeError):

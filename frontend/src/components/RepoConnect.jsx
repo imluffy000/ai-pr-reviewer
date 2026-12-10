@@ -127,6 +127,12 @@ export default function RepoConnect({ onConnected }) {
                   </div>
                   {repo.connected ? (
                     <Tag tone="pass">Connected</Tag>
+                  ) : repo.eligible === false ? (
+                    // Shown, not hidden, so a missing repository is explained
+                    // rather than looking like a bug in the list.
+                    <span title="CodeArmor currently reviews public repositories only.">
+                      <Tag>public repos only</Tag>
+                    </span>
                   ) : (
                     <button
                       className="btn btn--sm"

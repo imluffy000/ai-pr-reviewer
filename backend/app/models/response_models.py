@@ -1,9 +1,22 @@
 """Response bodies."""
 from typing import Dict, List
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
-from app.models.issue import Issue
+from app.models.issue import Issue, LocationStatus
+
+
+class ReviewedIssue(Issue):
+    """An issue read back from storage, verification labels included.
+
+    Issue drops verification fields from input so a model cannot set them;
+    a stored finding was labelled by the verifier, so they are kept here.
+    """
+
+    @model_validator(mode="before")
+    @classmethod
+    def _ignore_model_supplied_verification(cls, value: object) -> object:
+        return value
 
 
 class IssueDetail(BaseModel):
@@ -16,6 +29,9 @@ class IssueDetail(BaseModel):
     line: int | None = None
     agreement: int = 1
     also_reported_as: List[str] = []
+    location_status: LocationStatus = "unchecked"
+    snippet_in_diff: bool | None = None
+    suggestion_verified: bool = False
 
 
 class FileReview(BaseModel):
@@ -76,17 +92,22 @@ class ReviewResponse(BaseModel):
     duration_ms: int | None = None
     cost_usd: float | None = None
 
+    # complete | partial. A partial review (diff truncated, or a reviewer did
+    # not finish) must never be presented like a complete one.
+    review_status: str = "complete"
     summary: str
     stats: ReviewStats
     files_with_issues: List[FileReview]
     folder_tree: Dict
     folder_view: str
-    issues: List[Issue]
+    issues: List[ReviewedIssue]
 
     merge_readiness: MergeReadiness = MergeReadiness()
     coverage: Coverage = Coverage()
     agent_errors: List[AgentError] = []
     dropped_findings: int = 0
+    # Counts of findings by location_status, plus snippet_mismatch.
+    verification: Dict[str, int] = {}
 
     posted_to_github: bool = False
     github_error: str | None = None
@@ -105,5 +126,6 @@ class ReviewSummaryItem(BaseModel):
     critical_issues: int
     score: int | None = None
     verdict: str | None = None
+    review_status: str = "complete"
     posted_to_github: bool = False
     created_at: str

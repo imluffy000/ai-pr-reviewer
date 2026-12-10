@@ -14,7 +14,7 @@ import json
 from typing import AsyncIterator
 
 from app.core.config import LLM_MODEL, REVIEW_COST_CEILING_USD
-from app.core.timeutil import iso_utc
+from app.core.timeutil import iso_utc, utcnow
 from app.core.logging import audit, logger, request_id_var
 from app.core.telemetry import (
     CostCeilingExceeded,
@@ -22,12 +22,13 @@ from app.core.telemetry import (
     check_cost_ceiling,
     current_trace,
 )
-from app.db.models import AgentRun, Repository, Review, User
+from app.db.models import AgentRun, Repository, Review, ReviewRun, User
 from app.github import client as gh
 from app.graph.nodes import FAN_IN_NODE, SPECIALIST_NODES
 from app.graph.workflow import get_graph
 from app.models.issue import Issue
 from app.services.diff_parser_service import parse_diff_files
+from app.services.finding_verification_service import verification_summary, verify_findings
 from app.services.integration_context_service import build_integration_context
 from app.services.review_message_service import generate_review_message
 from app.utils.helpers import (
@@ -36,7 +37,7 @@ from app.utils.helpers import (
     default_pr_state,
     truncate_diff,
 )
-from app.visualizer.review_output import build_structured_review
+from app.visualizer.review_output import build_structured_review, review_status
 
 
 def _review_context(context: dict, repo: Repository | None, coverage: dict) -> str:
@@ -174,6 +175,15 @@ def _serialisable(structured: dict) -> dict:
 def review_payload(review: Review, cached: bool = False) -> dict:
     """Rehydrate a stored review into the API response shape."""
     payload = review.data
+    # Reviews stored before review_status existed: derive it from what was
+    # recorded, rather than defaulting an old partial review to "complete".
+    payload.setdefault(
+        "review_status",
+        review_status(
+            {"truncated": (payload.get("coverage") or {}).get("truncated")},
+            payload.get("agent_errors"),
+        ),
+    )
     payload.update(
         {
             "review_id": review.id,
@@ -222,14 +232,53 @@ async def stream_review(
     # the finally block runs.
     previous = current_trace.get()
     current_trace.set(trace)
+
+    # Opened before any work and closed however the attempt ends, so a failed,
+    # abandoned or restart-killed review is visible and its spend is counted.
+    run = ReviewRun.create(user=user, repository=repo, pr_number=pr_number)
     try:
         async for event in _run_review(
             user, repo, pr_number, github_token, use_cache, trace
         ):
+            _record_outcome(run, event)
             yield event
     finally:
         current_trace.set(previous)
         trace.log_summary()
+        _close_run(run, trace)
+
+
+def _record_outcome(run: ReviewRun, event: dict) -> None:
+    kind = event.get("event")
+    if kind == "cached":
+        run.status = "cached"
+    elif kind == "complete":
+        if run.status != "cached":
+            run.status = "completed"
+        try:
+            payload = json.loads(event["data"])
+        except (TypeError, ValueError):
+            return
+        run.review = payload.get("review_id")
+        run.head_sha = payload.get("head_sha")
+    elif kind == "error":
+        run.status = "failed"
+        run.error = str(event.get("data") or "")[:500]
+
+
+def _close_run(run: ReviewRun, trace: Trace) -> None:
+    # Still "running" here means the consumer stopped iterating: the browser
+    # disconnected and the route abandoned the stream.
+    if run.status == "running":
+        run.status = "cancelled"
+        run.error = "The review was abandoned before it finished."
+    run.cost_usd = round(trace.total_cost_usd, 6)
+    run.finished_at = utcnow()
+    try:
+        run.save()
+    except Exception:
+        # Never let bookkeeping turn a finished review into a failed request.
+        logger.exception("Could not record the outcome of review run %s", run.id)
 
 
 async def _run_review(
@@ -336,14 +385,19 @@ async def _run_review(
         yield {"event": "error", "data": "The review did not produce a result."}
         return
 
+    # Checked against the full raw diff, not the budgeted text the agents saw,
+    # so a finding about an omitted file is still located correctly.
+    issues = verify_findings(final_state.get("all_issues") or [], diff)
+
     structured = build_structured_review(
         summary=final_state["final_summary"],
-        issues=final_state.get("all_issues") or [],
+        issues=issues,
         folder_tree=final_state.get("folder_tree") or {},
         merge_readiness=final_state.get("merge_readiness") or {},
         coverage=coverage,
         agent_errors=final_state.get("agent_errors") or [],
         dropped_findings=final_state.get("dropped_findings", 0),
+        verification=verification_summary(issues),
     )
 
     review = _persist(

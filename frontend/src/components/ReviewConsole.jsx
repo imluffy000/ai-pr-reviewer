@@ -6,16 +6,18 @@ import {
   Check,
   Copy,
   FileCode2,
+  MessageSquareWarning,
   Send,
   Sparkles,
   X,
 } from 'lucide-react'
 import ConsoleSkeleton from './ConsoleSkeleton'
 import { GithubMark } from './BrandIcons'
-import { api, API_BASE } from '../api'
+import { api, API_BASE, FEEDBACK_URL } from '../api'
 import MergeGate from './MergeGate'
 import TracePanel from './TracePanel'
 import { formatMessageText } from '../lib/markdown.jsx'
+import { buildMarkdownReport, locationLabel } from '../lib/report'
 import {
   Banner,
   Empty,
@@ -52,6 +54,34 @@ const TABS = [
   { id: 'trace', label: 'Trace' },
   { id: 'ask', label: 'Ask' },
 ]
+// A sample report has no trace on the server and no one to ask.
+const SAMPLE_TABS = TABS.filter((t) => t.id === 'findings' || t.id === 'summary')
+
+// How a run that did not produce a report ended. Each reads differently,
+// because "the server restarted" and "your budget is used up" call for
+// different next steps, and neither is a finished review.
+const FAILURE = {
+  failed: {
+    title: 'The review did not finish',
+    retry: 'Try again',
+  },
+  interrupted: {
+    title: 'The review was interrupted',
+    note:
+      'The connection to the review dropped before it finished - usually a server restart. ' +
+      'Nothing was saved and nothing was posted to GitHub, so running it again is safe.',
+    retry: 'Run it again',
+  },
+  stalled: {
+    title: 'The review stopped responding',
+    note: 'Nothing has arrived for a few minutes. Nothing was posted to GitHub, so running it again is safe.',
+    retry: 'Run it again',
+  },
+  refused: {
+    title: 'The review could not start',
+    retry: 'Check again',
+  },
+}
 
 export default function ReviewConsole(props) {
   // The provider lives here rather than at the root: this is the only surface
@@ -64,12 +94,22 @@ export default function ReviewConsole(props) {
 }
 
 function Console({ review, onExit }) {
-  const { repoId, repoFullName, prNumber, prTitle, postToGitHub, reviewId } = review
+  const { repoId, repoFullName, prNumber, prTitle, postToGitHub, reviewId, sample } = review
   const { fade, popIn } = useVariants()
 
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState(null)
+  const [error, setErrorText] = useState(null)
+  const [errorKind, setErrorKind] = useState('failed')
+  const setError = useCallback((message, kind = 'failed') => {
+    setErrorText(message)
+    setErrorKind(kind)
+  }, [])
+  // Posting is a deployment setting; until it is known the button stays hidden
+  // rather than appearing and then failing.
+  const [postingEnabled, setPostingEnabled] = useState(false)
+  // Whether a saved review still describes the pull request's current head.
+  const [freshness, setFreshness] = useState(null)
   const [stages, setStages] = useState(PENDING)
   const [coverageNotice, setCoverageNotice] = useState(null)
   // A stored review that was deleted, or that belongs to another account,
@@ -92,9 +132,37 @@ function Console({ review, onExit }) {
     if (chatRef.current) chatRef.current.scrollTop = chatRef.current.scrollHeight
   }, [chat])
 
+  // --- a sample report: no session, no requests ---------------------------
+  useEffect(() => {
+    if (!sample) return
+    setData(sample)
+    setStages(Object.fromEntries(STAGES.map((s) => [s.id, 'done'])))
+    setLoading(false)
+  }, [sample])
+
+  useEffect(() => {
+    if (sample) return undefined
+    let cancelled = false
+    api('/reviews/budget')
+      .then((budget) => { if (!cancelled) setPostingEnabled(Boolean(budget.posting_enabled)) })
+      .catch(() => { /* posting stays hidden; Copy report still works */ })
+    return () => { cancelled = true }
+  }, [sample])
+
+  // A saved review is of one commit. Ask whether the pull request has moved on.
+  useEffect(() => {
+    if (sample || !data?.review_id || !data.cached) return undefined
+    let cancelled = false
+    setFreshness(null)
+    api(`/reviews/${data.review_id}/freshness`)
+      .then((result) => { if (!cancelled) setFreshness(result) })
+      .catch(() => { /* unknown freshness is shown as nothing, not as fresh */ })
+    return () => { cancelled = true }
+  }, [sample, data?.review_id, data?.cached])
+
   // --- load a stored review ----------------------------------------------
   useEffect(() => {
-    if (!reviewId || attempt > 0) return undefined
+    if (sample || !reviewId || attempt > 0) return undefined
     let cancelled = false
     setLoading(true)
     setError(null)
@@ -119,6 +187,7 @@ function Console({ review, onExit }) {
   useEffect(() => {
     // A stored review is fetched above; only re-stream when the user asked
     // for a fresh run.
+    if (sample) return undefined
     if (reviewId && attempt === 0) return undefined
     if (!repoId) {
       setError('This review is not linked to a connected repository, so it cannot be re-run.')
@@ -127,26 +196,49 @@ function Console({ review, onExit }) {
     }
 
     let closed = false
+    let source = null
+    let watchdog
     setLoading(true)
     setError(null)
     setNotFound(false)
     setCoverageNotice(null)
     setStages({ ...PENDING, fetch_diff: 'active' })
 
-    const source = new EventSource(
+    // EventSource cannot read an HTTP error status, so a refused start (budget
+    // used, reviews paused) would otherwise look like a dropped connection.
+    // Ask first, then stream.
+    api('/reviews/budget')
+      .then((budget) => {
+        if (closed) return
+        if (budget.paused) {
+          throw new Error('New reviews are paused on this deployment. Saved reviews are still available.')
+        }
+        if (budget.user_remaining_usd != null && budget.user_remaining_usd <= 0) {
+          throw new Error("You have used today's review budget. Saved reviews are still available.")
+        }
+        openStream()
+      })
+      .catch((err) => {
+        if (closed) return
+        closed = true
+        setError(err.message, 'refused')
+        setLoading(false)
+      })
+
+    function openStream() {
+    source = new EventSource(
       `${API_BASE}/reviews/stream?repo_id=${repoId}&pr_number=${prNumber}` +
         (attempt > 0 ? '&refresh=true' : ''),
       { withCredentials: true }
     )
 
-    let watchdog
     const kick = () => {
       clearTimeout(watchdog)
       watchdog = setTimeout(() => {
         if (closed) return
         closed = true
         source.close()
-        setError('The review stopped responding. Nothing has arrived for a few minutes.')
+        setError('Nothing has arrived from the review for a few minutes.', 'stalled')
         setLoading(false)
       }, WATCHDOG_MS)
     }
@@ -216,20 +308,29 @@ function Console({ review, onExit }) {
       source.close()
     })
 
+    // A transport failure is an interruption, not a result. While the browser
+    // is still retrying (CONNECTING) it may recover; once it gives up, or the
+    // server never sends `complete`, the run is over without a report.
     source.onerror = () => {
-      if (closed || source.readyState !== EventSource.CLOSED) return
+      if (closed) return
+      if (source.readyState === EventSource.CONNECTING) {
+        // The browser would silently restart the review from scratch on
+        // reconnect. Stop instead, and let the user choose to run it again.
+        source.close()
+      }
       clearTimeout(watchdog)
       closed = true
-      setError('Lost the connection to the review stream.')
+      setError('Lost the connection to the review stream.', 'interrupted')
       setLoading(false)
+    }
     }
 
     return () => {
       closed = true
       clearTimeout(watchdog)
-      source.close()
+      if (source) source.close()
     }
-  }, [repoId, prNumber, attempt, reviewId])
+  }, [repoId, prNumber, attempt, reviewId, sample, setError])
 
   const publishToGitHub = useCallback(async (reviewId) => {
     setPublish({ busy: true, error: null })
@@ -244,11 +345,18 @@ function Console({ review, onExit }) {
 
   const published = useRef(false)
   useEffect(() => {
-    if (postToGitHub && data?.review_id && !data.posted_to_github && !published.current) {
+    if (
+      postToGitHub &&
+      postingEnabled &&
+      !sample &&
+      data?.review_id &&
+      !data.posted_to_github &&
+      !published.current
+    ) {
       published.current = true
       publishToGitHub(data.review_id)
     }
-  }, [postToGitHub, data, publishToGitHub])
+  }, [postToGitHub, postingEnabled, sample, data, publishToGitHub])
 
   useEffect(() => { setFileIndex(0) }, [data?.review_id])
 
@@ -258,6 +366,10 @@ function Console({ review, onExit }) {
   const severity = stats?.by_severity || {}
   const readiness = data?.merge_readiness || {}
   const done = STAGES.filter((s) => stages[s.id] === 'done').length
+  const partial = data?.review_status === 'partial'
+  const stale = freshness?.stale === true
+  const tabs = sample ? SAMPLE_TABS : TABS
+  const failure = FAILURE[errorKind] || FAILURE.failed
 
   const copy = async (text, key) => {
     try {
@@ -371,7 +483,9 @@ function Console({ review, onExit }) {
               <strong>#{prNumber}</strong>
             </div>
             <div className="console__head-actions">
-              <Tag tone={error ? 'fail' : 'warn'}>{error ? 'stopped' : 'running'}</Tag>
+              <Tag tone={error ? 'fail' : 'warn'}>
+                {!error ? 'running' : errorKind === 'interrupted' ? 'interrupted' : 'stopped'}
+              </Tag>
             </div>
           </header>
 
@@ -382,14 +496,17 @@ function Console({ review, onExit }) {
                 actions={
                   <>
                     <button className="btn btn--sm btn--primary" onClick={() => setAttempt((n) => n + 1)}>
-                      Try again
+                      {failure.retry}
                     </button>
                     <button className="btn btn--sm" onClick={onExit}>Back</button>
                   </>
                 }
               >
-                <strong style={{ display: 'block', marginBottom: 2 }}>The review did not finish</strong>
+                <strong style={{ display: 'block', marginBottom: 2 }} data-testid="failure-title">
+                  {failure.title}
+                </strong>
                 {error}
+                {failure.note && <span style={{ display: 'block', marginTop: 4 }}>{failure.note}</span>}
               </Banner>
             ) : (
               <div className="progress" role="status" aria-live="polite">
@@ -499,7 +616,7 @@ function Console({ review, onExit }) {
           {repoFullName}#{prNumber}
           <br />
           {data?.head_sha && <>sha {data.head_sha.slice(0, 7)}<br /></>}
-          {data?.cached ? 'saved result' : 'fresh run'}
+          {sample ? 'sample report' : data?.cached ? 'saved result' : 'fresh run'}
         </div>
       </aside>
 
@@ -512,21 +629,32 @@ function Console({ review, onExit }) {
           </div>
 
           <div className="console__head-actions">
-            {!data?.posted_to_github ? (
+            {sample && <Tag>sample</Tag>}
+            {partial && <Tag tone="warn">partial</Tag>}
+            {stale && <Tag tone="warn">stale</Tag>}
+            {data?.posted_to_github ? (
+              <Tag tone="pass">posted</Tag>
+            ) : postingEnabled && !sample ? (
+              // Always an explicit click, and always a comment: CodeArmor
+              // never approves or requests changes on anyone's behalf.
               <button
                 className="btn btn--sm"
                 disabled={publish.busy}
                 onClick={() => publishToGitHub(data.review_id)}
+                title="Posts this report as a comment on the pull request. Never an approval."
               >
                 <GithubMark size={12} />
-                {publish.busy ? 'Posting' : 'Post to GitHub'}
+                {publish.busy ? 'Posting' : 'Post as comment'}
               </button>
-            ) : (
-              <Tag tone="pass">posted</Tag>
-            )}
-            <button className="btn btn--sm" onClick={() => copy(data?.summary, 'summary')}>
-              {copied === 'summary' ? <Check size={12} strokeWidth={2.5} /> : <Copy size={12} strokeWidth={2} />}
-              {copied === 'summary' ? 'Copied' : copied === 'summary:failed' ? 'Copy failed' : 'Copy'}
+            ) : null}
+            <button
+              className="btn btn--sm"
+              onClick={() =>
+                copy(buildMarkdownReport(data, { repoFullName, prNumber, stale }), 'report')
+              }
+            >
+              {copied === 'report' ? <Check size={12} strokeWidth={2.5} /> : <Copy size={12} strokeWidth={2} />}
+              {copied === 'report' ? 'Copied' : copied === 'report:failed' ? 'Copy failed' : 'Copy report'}
             </button>
             <button className="btn btn--sm btn--ghost" onClick={onExit} aria-label="Close report">
               <X size={14} strokeWidth={2} aria-hidden="true" />
@@ -535,6 +663,43 @@ function Console({ review, onExit }) {
         </header>
 
         <div className="console__body">
+          {sample && (
+            <Banner tone="info">
+              A sample report on a synthetic pull request, so you can see what a review looks
+              like before signing in. Nothing here came from your code.
+            </Banner>
+          )}
+          {partial && (
+            <Banner tone="warn">
+              <strong style={{ display: 'block', marginBottom: 2 }}>Partial review</strong>
+              {data?.agent_errors?.length
+                ? `These reviewers did not finish: ${data.agent_errors.map((e) => e.agent).join(', ')}. `
+                : ''}
+              {data?.coverage?.truncated
+                ? `Only about ${data.coverage.reviewed_percent}% of the diff was read. `
+                : ''}
+              Anything those parts would have found is missing, so the absence of a finding here
+              says nothing about them.
+            </Banner>
+          )}
+          {stale && (
+            <Banner
+              tone="warn"
+              actions={
+                repoId ? (
+                  <button className="btn btn--sm" onClick={() => setAttempt((n) => n + 1)}>
+                    Review the latest commit
+                  </button>
+                ) : null
+              }
+            >
+              <strong style={{ display: 'block', marginBottom: 2 }}>Stale review</strong>
+              The pull request has new commits since this review
+              {data?.head_sha ? ` of ${data.head_sha.slice(0, 7)}` : ''}. These findings describe
+              code that may no longer be there.
+            </Banner>
+          )}
+
           <MergeGate
             readiness={readiness}
             coverage={data?.coverage}
@@ -561,7 +726,7 @@ function Console({ review, onExit }) {
           {data?.github_error && <Banner tone="fail">Could not post to GitHub: {data.github_error}</Banner>}
 
           <div className="segment" role="tablist" aria-label="Report sections">
-            {TABS.map((item) => (
+            {tabs.map((item) => (
               <button
                 key={item.id}
                 role="tab"
@@ -608,6 +773,7 @@ function Console({ review, onExit }) {
                           </p>
                           {activeFile.issues.map((issue, index) => {
                             const level = String(issue.severity || '').toLowerCase()
+                            const where = locationLabel(issue.location_status)
                             return (
                               <article key={index} className={`finding finding--${level}`}>
                                 <header className="finding__head">
@@ -615,6 +781,10 @@ function Console({ review, onExit }) {
                                   <Tag>{issue.category}</Tag>
                                   {issue.agreement > 1 && (
                                     <Tag>{issue.agreement} agents agreed</Tag>
+                                  )}
+                                  {where && <Tag tone="warn">unverified: {where}</Tag>}
+                                  {issue.snippet_in_diff === false && (
+                                    <Tag tone="warn">quoted code not found in the diff</Tag>
                                   )}
                                   {issue.line ? (
                                     <span className="finding__loc">line {issue.line}</span>
@@ -650,7 +820,12 @@ function Console({ review, onExit }) {
 
                                 {issue.suggestion_snippet && (
                                   <div className="finding__block">
-                                    <h4>Suggested fix</h4>
+                                    <h4>
+                                      Suggested fix{' '}
+                                      <span className="legend" style={{ textTransform: 'none' }}>
+                                        unverified: not compiled, run or tested
+                                      </span>
+                                    </h4>
                                     <div className="code-well code-well--add">
                                       <pre>{issue.suggestion_snippet}</pre>
                                     </div>
@@ -765,12 +940,22 @@ function Console({ review, onExit }) {
             </m.div>
           </AnimatePresence>
 
-          {data?.created_at && (
+          {data?.created_at && !sample && (
             <p className="legend">
               reviewed {new Date(data.created_at).toLocaleString()}
               {data.cached ? ' · served from the saved result' : ''}
               {data.stats ? ` · ${formatDuration(data.duration_ms)}` : ''}
               {data.cost_usd != null ? ` · ${formatCost(data.cost_usd)}` : ''}
+            </p>
+          )}
+
+          {FEEDBACK_URL && (
+            <p className="legend cluster" style={{ gap: 6 }}>
+              <MessageSquareWarning size={12} strokeWidth={2} aria-hidden="true" />
+              <a href={FEEDBACK_URL} target="_blank" rel="noreferrer">
+                Report a wrong or missing finding
+              </a>
+              <span>- describe it in words; please do not paste private code</span>
             </p>
           )}
         </div>

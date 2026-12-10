@@ -1,0 +1,351 @@
+{
+  "review_status": "complete",
+  "summary": "Not ready to merge: the new search endpoint builds SQL from user input, and the migration drops a column and tightens another in one step.\n- The name parameter is interpolated into a LIKE clause, so any caller can read or alter the users table.\n- GET /users/{user_id} was removed; existing clients of that route will start receiving 404s.\n- legacy_email is dropped in the same release that starts depending on email being non-null.\nRecommendation: parameterise the query, keep the old route until callers move, and split the migration.",
+  "stats": {
+    "total_issues": 5,
+    "files_affected": 3,
+    "by_severity": {
+      "CRITICAL": 1,
+      "HIGH": 2,
+      "MEDIUM": 2,
+      "LOW": 0
+    },
+    "by_category": {
+      "SECURITY": 2,
+      "QUALITY": 0,
+      "PERFORMANCE": 0,
+      "TESTING": 1,
+      "ARCHITECTURE": 0,
+      "INTEGRATION": 2
+    },
+    "blocking_issues": 3,
+    "score": 63,
+    "score_label": "Needs attention"
+  },
+  "files_with_issues": [
+    {
+      "path": "app/routes/users.py",
+      "issue_count": 3,
+      "issues": [
+        {
+          "severity": "CRITICAL",
+          "category": "SECURITY",
+          "problem": "SQL injection: `name` is interpolated into the query string, so a value like `%' OR '1'='1` returns every user, and a crafted value can run arbitrary SQL.",
+          "recommendation": "Pass the search term as a bound parameter and add the wildcards to the value, not the SQL.",
+          "code_snippet": "query = f\"SELECT id, name, email FROM users WHERE name LIKE '%{name}%'\"",
+          "suggestion_snippet": "query = \"SELECT id, name, email FROM users WHERE name LIKE ?\"\nreturn db.fetch_all(query, (f\"%{name}%\",))",
+          "line": 11,
+          "agreement": 1,
+          "also_reported_as": [],
+          "location_status": "verified",
+          "snippet_in_diff": true,
+          "suggestion_verified": false
+        },
+        {
+          "severity": "HIGH",
+          "category": "INTEGRATION",
+          "problem": "GET /users/{user_id} was removed in the same change that adds /users/search. Any client still calling the old route breaks on deploy.",
+          "recommendation": "Keep the old route (or a redirect) until every caller has moved, and remove it in a later release.",
+          "code_snippet": "@router.get(\"/users/search\")",
+          "suggestion_snippet": null,
+          "line": 10,
+          "agreement": 1,
+          "also_reported_as": [],
+          "location_status": "verified",
+          "snippet_in_diff": true,
+          "suggestion_verified": false
+        },
+        {
+          "severity": "MEDIUM",
+          "category": "SECURITY",
+          "problem": "The search response now includes `email` for every matching user, to any caller of an unauthenticated endpoint.",
+          "recommendation": "Return only the fields the search UI needs, and require authentication for any field that identifies a person.",
+          "code_snippet": null,
+          "suggestion_snippet": null,
+          "line": 11,
+          "agreement": 1,
+          "also_reported_as": [],
+          "location_status": "verified",
+          "snippet_in_diff": null,
+          "suggestion_verified": false
+        }
+      ]
+    },
+    {
+      "path": "migrations/0007_drop_legacy_email.sql",
+      "issue_count": 1,
+      "issues": [
+        {
+          "severity": "HIGH",
+          "category": "INTEGRATION",
+          "problem": "DROP COLUMN and SET NOT NULL in one migration: the old application version still reads legacy_email during a rolling deploy, and existing rows with a null email make the migration fail.",
+          "recommendation": "Expand and contract: backfill email first, deploy code that no longer reads legacy_email, then drop it in a later migration.",
+          "code_snippet": "ALTER TABLE users DROP COLUMN legacy_email;",
+          "suggestion_snippet": null,
+          "line": 2,
+          "agreement": 1,
+          "also_reported_as": [],
+          "location_status": "verified",
+          "snippet_in_diff": true,
+          "suggestion_verified": false
+        }
+      ]
+    },
+    {
+      "path": "tests/test_users.py",
+      "issue_count": 1,
+      "issues": [
+        {
+          "severity": "MEDIUM",
+          "category": "TESTING",
+          "problem": "No test covers the new search endpoint, including the injection case that a parameterised query should make harmless.",
+          "recommendation": "Add a test that searches for `%' OR '1'='1` and asserts it matches no users.",
+          "code_snippet": null,
+          "suggestion_snippet": null,
+          "line": null,
+          "agreement": 1,
+          "also_reported_as": [],
+          "location_status": "not_in_diff",
+          "snippet_in_diff": null,
+          "suggestion_verified": false
+        }
+      ]
+    }
+  ],
+  "folder_tree": {
+    "type": "dir",
+    "dirs": {
+      "app": {
+        "type": "dir",
+        "dirs": {
+          "routes": {
+            "type": "dir",
+            "dirs": {},
+            "files": {
+              "users.py": [
+                {
+                  "severity": "CRITICAL",
+                  "category": "SECURITY",
+                  "problem": "SQL injection: `name` is interpolated into the query string, so a value like `%' OR '1'='1` returns every user, and a crafted value can run arbitrary SQL.",
+                  "recommendation": "Pass the search term as a bound parameter and add the wildcards to the value, not the SQL.",
+                  "line": 11,
+                  "agreement": 1
+                },
+                {
+                  "severity": "HIGH",
+                  "category": "INTEGRATION",
+                  "problem": "GET /users/{user_id} was removed in the same change that adds /users/search. Any client still calling the old route breaks on deploy.",
+                  "recommendation": "Keep the old route (or a redirect) until every caller has moved, and remove it in a later release.",
+                  "line": 10,
+                  "agreement": 1
+                },
+                {
+                  "severity": "MEDIUM",
+                  "category": "SECURITY",
+                  "problem": "The search response now includes `email` for every matching user, to any caller of an unauthenticated endpoint.",
+                  "recommendation": "Return only the fields the search UI needs, and require authentication for any field that identifies a person.",
+                  "line": 11,
+                  "agreement": 1
+                }
+              ]
+            }
+          }
+        },
+        "files": {}
+      },
+      "migrations": {
+        "type": "dir",
+        "dirs": {},
+        "files": {
+          "0007_drop_legacy_email.sql": [
+            {
+              "severity": "HIGH",
+              "category": "INTEGRATION",
+              "problem": "DROP COLUMN and SET NOT NULL in one migration: the old application version still reads legacy_email during a rolling deploy, and existing rows with a null email make the migration fail.",
+              "recommendation": "Expand and contract: backfill email first, deploy code that no longer reads legacy_email, then drop it in a later migration.",
+              "line": 2,
+              "agreement": 1
+            }
+          ]
+        }
+      },
+      "tests": {
+        "type": "dir",
+        "dirs": {},
+        "files": {
+          "test_users.py": [
+            {
+              "severity": "MEDIUM",
+              "category": "TESTING",
+              "problem": "No test covers the new search endpoint, including the injection case that a parameterised query should make harmless.",
+              "recommendation": "Add a test that searches for `%' OR '1'='1` and asserts it matches no users.",
+              "line": null,
+              "agreement": 1
+            }
+          ]
+        }
+      }
+    },
+    "files": {}
+  },
+  "folder_view": "Files with findings:\n\u251c\u2500\u2500 app\n\u2502   \u2514\u2500\u2500 routes\n\u2502       \u2514\u2500\u2500 users.py\n\u2502           \u251c\u2500 [CRITICAL] SECURITY (line 11): SQL injection: `name` is interpolated into the query string, so a value like `%' OR '1'='1` returns every user, and a crafted value can run arbitrary SQL.\n\u2502           \u2502  -> Fix: Pass the search term as a bound parameter and add the wildcards to the value, not the SQL.\n\u2502           \u251c\u2500 [HIGH] INTEGRATION (line 10): GET /users/{user_id} was removed in the same change that adds /users/search. Any client still calling the old route breaks on deploy.\n\u2502           \u2502  -> Fix: Keep the old route (or a redirect) until every caller has moved, and remove it in a later release.\n\u2502           \u2514\u2500 [MEDIUM] SECURITY (line 11): The search response now includes `email` for every matching user, to any caller of an unauthenticated endpoint.\n\u2502              -> Fix: Return only the fields the search UI needs, and require authentication for any field that identifies a person.\n\u251c\u2500\u2500 migrations\n\u2502   \u2514\u2500\u2500 0007_drop_legacy_email.sql\n\u2502       \u2514\u2500 [HIGH] INTEGRATION (line 2): DROP COLUMN and SET NOT NULL in one migration: the old application version still reads legacy_email during a rolling deploy, and existing rows with a null email make the migration fail.\n\u2502          -> Fix: Expand and contract: backfill email first, deploy code that no longer reads legacy_email, then drop it in a later migration.\n\u2514\u2500\u2500 tests\n    \u2514\u2500\u2500 test_users.py\n        \u2514\u2500 [MEDIUM] TESTING: No test covers the new search endpoint, including the injection case that a parameterised query should make harmless.\n           -> Fix: Add a test that searches for `%' OR '1'='1` and asserts it matches no users.",
+  "issues": [
+    {
+      "file": "app/routes/users.py",
+      "severity": "CRITICAL",
+      "category": "SECURITY",
+      "issue": "SQL injection: `name` is interpolated into the query string, so a value like `%' OR '1'='1` returns every user, and a crafted value can run arbitrary SQL.",
+      "suggestion": "Pass the search term as a bound parameter and add the wildcards to the value, not the SQL.",
+      "code_snippet": "query = f\"SELECT id, name, email FROM users WHERE name LIKE '%{name}%'\"",
+      "suggestion_snippet": "query = \"SELECT id, name, email FROM users WHERE name LIKE ?\"\nreturn db.fetch_all(query, (f\"%{name}%\",))",
+      "line": 11,
+      "agreement": 1,
+      "also_reported_as": [],
+      "location_status": "verified",
+      "snippet_in_diff": true,
+      "suggestion_verified": false
+    },
+    {
+      "file": "app/routes/users.py",
+      "severity": "HIGH",
+      "category": "INTEGRATION",
+      "issue": "GET /users/{user_id} was removed in the same change that adds /users/search. Any client still calling the old route breaks on deploy.",
+      "suggestion": "Keep the old route (or a redirect) until every caller has moved, and remove it in a later release.",
+      "code_snippet": "@router.get(\"/users/search\")",
+      "suggestion_snippet": null,
+      "line": 10,
+      "agreement": 1,
+      "also_reported_as": [],
+      "location_status": "verified",
+      "snippet_in_diff": true,
+      "suggestion_verified": false
+    },
+    {
+      "file": "migrations/0007_drop_legacy_email.sql",
+      "severity": "HIGH",
+      "category": "INTEGRATION",
+      "issue": "DROP COLUMN and SET NOT NULL in one migration: the old application version still reads legacy_email during a rolling deploy, and existing rows with a null email make the migration fail.",
+      "suggestion": "Expand and contract: backfill email first, deploy code that no longer reads legacy_email, then drop it in a later migration.",
+      "code_snippet": "ALTER TABLE users DROP COLUMN legacy_email;",
+      "suggestion_snippet": null,
+      "line": 2,
+      "agreement": 1,
+      "also_reported_as": [],
+      "location_status": "verified",
+      "snippet_in_diff": true,
+      "suggestion_verified": false
+    },
+    {
+      "file": "app/routes/users.py",
+      "severity": "MEDIUM",
+      "category": "SECURITY",
+      "issue": "The search response now includes `email` for every matching user, to any caller of an unauthenticated endpoint.",
+      "suggestion": "Return only the fields the search UI needs, and require authentication for any field that identifies a person.",
+      "code_snippet": null,
+      "suggestion_snippet": null,
+      "line": 11,
+      "agreement": 1,
+      "also_reported_as": [],
+      "location_status": "verified",
+      "snippet_in_diff": null,
+      "suggestion_verified": false
+    },
+    {
+      "file": "tests/test_users.py",
+      "severity": "MEDIUM",
+      "category": "TESTING",
+      "issue": "No test covers the new search endpoint, including the injection case that a parameterised query should make harmless.",
+      "suggestion": "Add a test that searches for `%' OR '1'='1` and asserts it matches no users.",
+      "code_snippet": null,
+      "suggestion_snippet": null,
+      "line": null,
+      "agreement": 1,
+      "also_reported_as": [],
+      "location_status": "not_in_diff",
+      "snippet_in_diff": null,
+      "suggestion_verified": false
+    }
+  ],
+  "merge_readiness": {
+    "verdict": "blocked",
+    "headline": "Not ready to merge: 3 blocking issue(s).",
+    "blockers": [
+      "This change adds a NOT NULL constraint, drops a column. Confirm the expand-and-contract sequence and the deploy order before merging.",
+      "Removed or renamed routes (GET /users/{user_id}) may break live clients.",
+      "1 critical finding(s) - see app/routes/users.py."
+    ],
+    "warnings": [],
+    "gates": {
+      "conflicts": {
+        "status": "pass",
+        "detail": "No conflicts with the base branch."
+      },
+      "ci": {
+        "status": "pass",
+        "detail": "3 check(s) passed."
+      },
+      "base_drift": {
+        "status": "pass",
+        "detail": "Up to date with the base branch."
+      },
+      "schema": {
+        "status": "fail",
+        "detail": "Destructive schema operations: adds a NOT NULL constraint, drops a column."
+      },
+      "contracts": {
+        "status": "fail",
+        "detail": "Routes removed or renamed: GET /users/{user_id}."
+      },
+      "dependencies": {
+        "status": "pass",
+        "detail": "No risky dependency changes."
+      },
+      "config": {
+        "status": "pass",
+        "detail": "No new required configuration."
+      },
+      "findings": {
+        "status": "fail",
+        "detail": "1 critical finding(s)."
+      },
+      "coverage": {
+        "status": "pass",
+        "detail": "The whole diff was reviewed."
+      },
+      "pipeline": {
+        "status": "pass",
+        "detail": "All reviewers completed."
+      }
+    },
+    "highest_severity": "CRITICAL"
+  },
+  "coverage": {
+    "reviewed_percent": 100,
+    "truncated": false,
+    "files_reviewed": [
+      "app/routes/users.py",
+      "migrations/0007_drop_legacy_email.sql"
+    ],
+    "files_not_reviewed": []
+  },
+  "agent_errors": [],
+  "dropped_findings": 0,
+  "verification": {
+    "verified": 4,
+    "file_only": 0,
+    "outside_diff": 0,
+    "not_in_diff": 1,
+    "unchecked": 0,
+    "snippet_mismatch": 0
+  },
+  "github_error": null,
+  "posted_to_github": false,
+  "review_id": null,
+  "repo_full_name": "codearmor-demo/sample-api",
+  "pr_number": 2,
+  "pr_title": "Add user search endpoint",
+  "head_sha": "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b",
+  "created_at": null,
+  "cached": false,
+  "sample": true
+}

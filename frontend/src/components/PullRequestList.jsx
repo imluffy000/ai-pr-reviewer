@@ -9,7 +9,57 @@ const STATES = [
   { id: 'all', label: 'All' },
 ]
 
+// Bump the version when what the disclosure says changes, so people who
+// accepted the old wording see the new one.
+const DISCLOSURE_KEY = 'codearmor.disclosure.v1'
+
+function readAcknowledged() {
+  try {
+    return window.localStorage.getItem(DISCLOSURE_KEY) === 'yes'
+  } catch {
+    return false
+  }
+}
+
+// Said before the first review rather than buried on the landing page: the
+// moment someone clicks Review is the moment their code leaves.
+function DataDisclosure({ onAccept }) {
+  return (
+    <Banner
+      tone="info"
+      actions={
+        <button className="btn btn--sm btn--primary" onClick={onAccept} data-testid="accept-disclosure">
+          I understand
+        </button>
+      }
+    >
+      <strong style={{ display: 'block', marginBottom: 2 }}>Before your first review</strong>
+      Running a review sends the pull request&apos;s diff through OpenRouter to an AI model
+      provider, once per reviewer. CodeArmor does not store the diff, but findings quote short
+      snippets of it, and those stay in the saved review until you delete it. Nothing is posted
+      to GitHub unless you choose to.
+    </Banner>
+  )
+}
+
 export default function PullRequestList({ repo, onReviewStart }) {
+  const [acknowledged, setAcknowledged] = useState(readAcknowledged)
+  const [postingEnabled, setPostingEnabled] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    api('/reviews/budget')
+      .then((budget) => { if (!cancelled) setPostingEnabled(Boolean(budget.posting_enabled)) })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [])
+
+  const accept = () => {
+    try {
+      window.localStorage.setItem(DISCLOSURE_KEY, 'yes')
+    } catch { /* still acknowledged for this session */ }
+    setAcknowledged(true)
+  }
   const [pulls, setPulls] = useState(null)
   const [state, setState] = useState('open')
   const [page, setPage] = useState(1)
@@ -90,17 +140,20 @@ export default function PullRequestList({ repo, onReviewStart }) {
           ))}
         </div>
 
-        <label className="checkbox">
-          <input type="checkbox" checked={post} onChange={(e) => setPost(e.target.checked)} />
-          <span>
-            Post the review to the pull request
-            <span className="legend" style={{ display: 'block' }}>
-              off by default; you can publish it afterwards
+        {postingEnabled && (
+          <label className="checkbox">
+            <input type="checkbox" checked={post} onChange={(e) => setPost(e.target.checked)} />
+            <span>
+              Post the review to the pull request as a comment
+              <span className="legend" style={{ display: 'block' }}>
+                off by default; never an approval; you can post it afterwards
+              </span>
             </span>
-          </span>
-        </label>
+          </label>
+        )}
       </div>
 
+      {!acknowledged && <DataDisclosure onAccept={accept} />}
       {error && <Banner tone="fail">{error}</Banner>}
       {pulls === null && loading && <SkeletonRows rows={4} label="Loading pull requests" />}
       {pulls !== null && pulls.length === 0 && !loading && (
@@ -128,13 +181,16 @@ export default function PullRequestList({ repo, onReviewStart }) {
               </div>
               <button
                 className="btn btn--sm btn--primary"
+                disabled={!acknowledged}
+                title={acknowledged ? undefined : 'Read the note above first'}
                 onClick={() =>
                   onReviewStart({
                     repoId: repo.id,
                     repoFullName: repo.full_name,
                     prNumber: pr.number,
                     prTitle: pr.title,
-                    postToGitHub: post,
+                    headSha: pr.head_sha,
+                    postToGitHub: postingEnabled && post,
                   })
                 }
               >

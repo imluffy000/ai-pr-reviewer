@@ -140,3 +140,32 @@ class AgentRun(BaseModel):
     parse_status = CharField(null=True)
     error = TextField(null=True)
     created_at = DateTimeField(default=utcnow, index=True)
+
+
+class ReviewRun(BaseModel):
+    """One attempt at a review, whether or not it produced a Review.
+
+    Review rows exist only for completed reviews, so before this a review that
+    failed, was abandoned, or died in a restart left no trace: the user saw a
+    broken stream with nothing to explain it, and the money it spent was not
+    counted anywhere. This row is written when an attempt starts and closed when
+    it ends, which gives three things:
+
+    * an interrupted state the UI can show, with a safe retry
+    * spend accounting over every attempt, for the per-user and total caps
+    * a failure rate that includes the failures
+    """
+
+    user = ForeignKeyField(User, backref="review_runs", on_delete="CASCADE")
+    repository = ForeignKeyField(
+        Repository, backref="review_runs", on_delete="CASCADE", null=True
+    )
+    pr_number = IntegerField()
+    head_sha = CharField(null=True)
+    # running | completed | cached | failed | cancelled | interrupted
+    status = CharField(default="running", index=True)
+    error = TextField(null=True)
+    cost_usd = FloatField(default=0.0)
+    review = ForeignKeyField(Review, null=True, on_delete="SET NULL", backref="runs")
+    started_at = DateTimeField(default=utcnow, index=True)
+    finished_at = DateTimeField(null=True)

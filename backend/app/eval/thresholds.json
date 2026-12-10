@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "set_on": "2026-12-10",
+  "set_before_tuning": true,
+  "note": "Release thresholds for the full review pipeline. They were written before any prompt was tuned against the expanded fixture set, and they must not be loosened to make a run pass: change them only in a reviewed pull request that explains why.",
+  "applies_to_mode": "pipeline",
+  "thresholds": [
+    {
+      "id": "no-unexplained-false-clear",
+      "metric": "unexplained_false_clear",
+      "split": "all",
+      "op": "<=",
+      "value": 0,
+      "why": "A 'clear' verdict on a must-block pull request is the most expensive mistake the product can make. A case only escapes this by documenting a known limitation in fixtures.py."
+    },
+    {
+      "id": "holdout-actionable-precision",
+      "metric": "actionable_precision",
+      "split": "holdout",
+      "op": ">=",
+      "value": 0.8,
+      "why": "At least four in five findings on cases nobody tuned against must be actionable, or users learn to skip the review."
+    }
+  ]
+}

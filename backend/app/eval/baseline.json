@@ -50,6 +50,41 @@
       "total": 21,
       "rate": 1.0,
       "failures": []
+    },
+    "fixture_schema": {
+      "name": "fixture_schema",
+      "passed": 555,
+      "total": 555,
+      "rate": 1.0,
+      "failures": []
+    },
+    "fixture_balance": {
+      "name": "fixture_balance",
+      "passed": 20,
+      "total": 20,
+      "rate": 1.0,
+      "failures": []
+    },
+    "deterministic_floor": {
+      "name": "deterministic_floor",
+      "passed": 58,
+      "total": 58,
+      "rate": 1.0,
+      "failures": []
+    },
+    "label_consistency": {
+      "name": "label_consistency",
+      "passed": 250,
+      "total": 250,
+      "rate": 1.0,
+      "failures": []
+    },
+    "scorecard": {
+      "name": "scorecard",
+      "passed": 22,
+      "total": 22,
+      "rate": 1.0,
+      "failures": []
     }
   }
 }

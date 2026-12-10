@@ -38,3 +38,60 @@ class TestStaticAnalysis(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSpotBugsReportParsing(unittest.TestCase):
+    """The SpotBugs report is derived from code under review: untrusted XML."""
+
+    def test_parses_bug_instances(self):
+        from app.static_analysis.java.spotbugs_runner import parse_spotbugs_xml
+
+        report = (
+            "<BugCollection>"
+            '<BugInstance type="NP_NULL_ON_SOME_PATH" priority="1">'
+            '<SourceLine sourcepath="com/acme/Repo.java"/>'
+            "</BugInstance>"
+            '<BugInstance type="DM_DEFAULT_ENCODING" priority="3"/>'
+            "</BugCollection>"
+        )
+
+        findings = parse_spotbugs_xml(report)
+
+        self.assertEqual(
+            [(f["file"], f["severity"], f["issue"]) for f in findings],
+            [
+                ("com/acme/Repo.java", "HIGH", "NP_NULL_ON_SOME_PATH"),
+                ("unknown", "LOW", "DM_DEFAULT_ENCODING"),
+            ],
+        )
+
+    def test_entity_expansion_is_refused(self):
+        from app.static_analysis.java.spotbugs_runner import parse_spotbugs_xml
+
+        billion_laughs = (
+            '<?xml version="1.0"?>'
+            '<!DOCTYPE lolz [<!ENTITY lol "lol">'
+            '<!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">'
+            '<!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">]>'
+            '<BugCollection><BugInstance type="&lol3;"/></BugCollection>'
+        )
+
+        self.assertEqual(parse_spotbugs_xml(billion_laughs), [])
+
+    def test_external_entities_are_refused(self):
+        from app.static_analysis.java.spotbugs_runner import parse_spotbugs_xml
+
+        xxe = (
+            '<?xml version="1.0"?>'
+            '<!DOCTYPE r [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+            '<BugCollection><BugInstance type="&xxe;"/></BugCollection>'
+        )
+
+        self.assertEqual(parse_spotbugs_xml(xxe), [])
+
+    def test_empty_and_malformed_reports_yield_nothing(self):
+        from app.static_analysis.java.spotbugs_runner import parse_spotbugs_xml
+
+        self.assertEqual(parse_spotbugs_xml(""), [])
+        self.assertEqual(parse_spotbugs_xml("   \n"), [])
+        self.assertEqual(parse_spotbugs_xml("<BugCollection><unclosed>"), [])

@@ -17,20 +17,20 @@ from app.github.client import (
     DEFAULT_TIMEOUT,
 )
 
-# `repo` is broad - read *and write* on every repository the user can reach.
-# It is the only classic OAuth scope that can list and diff private
-# repositories, which the product requires, and `repo` is also what lets
-# CodeArmor post its review comment back.
+# The pilot asks for `public_repo`, not `repo`. `repo` grants read *and write*
+# on every repository the user can reach, including private ones, and a
+# long-lived token with that reach is the worst thing this service could leak.
+# `public_repo` is still enough to read public pull requests and to post the
+# explicit, comment-only review back to them.
 #
-# If you only ever review public repositories, set
-# GITHUB_OAUTH_SCOPES="read:user public_repo" and the grant shrinks
-# accordingly. The durable fix is a GitHub App with per-repository
-# installation and granular permissions (Contents: read, Pull requests:
-# write) plus short-lived installation tokens instead of a long-lived user
-# token at rest - see the README roadmap.
+# Private repositories wait for a GitHub App with per-repository installation,
+# granular permissions (Contents: read, Pull requests: write) and short-lived
+# installation tokens - see docs/security.md. Setting
+# GITHUB_OAUTH_SCOPES="read:user repo" without ALLOW_PRIVATE_REPOS still keeps
+# private repositories out, because repo_routes refuses to connect them.
 import os
 
-OAUTH_SCOPES = os.getenv("GITHUB_OAUTH_SCOPES", "read:user repo")
+OAUTH_SCOPES = os.getenv("GITHUB_OAUTH_SCOPES", "read:user public_repo")
 
 # GitHub's authorize endpoint accepts a `prompt` parameter; allowlist it rather
 # than reflecting whatever arrives in the query string into an outbound URL.

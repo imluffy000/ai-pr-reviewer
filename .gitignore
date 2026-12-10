@@ -41,3 +41,7 @@ coverage/
 .idea/
 .DS_Store
 *.log
+
+# Playwright output
+frontend/test-results/
+frontend/playwright-report/

@@ -1,0 +1,45 @@
+# Two sites on one machine. Caddy obtains and renews both certificates.
+# Ports 80 and 443 must be open in the Oracle security list AND in the VM's
+# own firewall (see deploy/README.md).
+{
+	email {$ACME_EMAIL}
+}
+
+# The frontend: static files baked into the image at /srv.
+{$APP_DOMAIN} {
+	root * /srv
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		X-Frame-Options DENY
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	# Hashed filenames, so they can be cached forever.
+	@assets path /assets/*
+	header @assets Cache-Control "public, max-age=31536000, immutable"
+
+	file_server
+
+	# The app has no client-side routes, so an unknown path is a real 404.
+	handle_errors 404 {
+		rewrite * /404.html
+		file_server {
+			status 404
+		}
+	}
+}
+
+# The API.
+{$API_DOMAIN} {
+	reverse_proxy api:8000 {
+		# Reviews stream progress over server-sent events for minutes.
+		# Send each event as it is written instead of buffering.
+		flush_interval -1
+	}
+	header -Server
+}

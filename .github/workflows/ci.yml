@@ -30,10 +30,30 @@ jobs:
       - name: Security scan the backend
         run: python -m bandit -r app -x app/venv,app/scripts -ll
 
+  eval:
+    # Its own job, so a failing test or lint step above cannot skip it: a
+    # regression in review quality must always be reported.
+    name: Offline evaluation
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      ENVIRONMENT: development
+      SESSION_SECRET: ci-only-secret-value-long-enough-for-tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: backend/.python-version
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: pip install --upgrade pip && pip install -r requirements.txt
       - name: Evaluation harness (offline)
         # Offline only: no model calls, no credits, deterministic. Fails the
         # build on a regression against app/eval/baseline.json.
-        # Run `python -m app.eval.run --live` by hand when a prompt changes.
+        # Live runs (`--live`) cost credits and need a reviewed scorecard;
+        # see backend/app/eval/README.md.
         run: python -m app.eval.run
 
   frontend:
@@ -51,6 +71,33 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run build
+
+  e2e:
+    # The main flow in a real browser against the production build, with the
+    # API mocked: sign-in, the data notice, a streamed review, Copy report, and
+    # the states that must never look like a clean pass (interrupted, refused,
+    # partial, stale).
+    name: Browser tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-traces
+          path: frontend/test-results
+          retention-days: 7
 
   secrets:
     name: Secret and artifact scan

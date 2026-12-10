@@ -16,11 +16,14 @@ import json
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sse_starlette.sse import EventSourceResponse
 
+from app.core import config
 from app.core.logging import audit, logger
 from app.core.timeutil import iso_utc
-from app.db.models import Repository, Review, User
+from app.db.models import Repository, Review, ReviewRun, User
+from app.github import client as gh
 from app.models.request_models import ChatRequest, PostReviewRequest, ReviewRequest
 from app.models.response_models import ReviewResponse, ReviewSummaryItem
+from app.services.access_policy import ensure_posting_allowed, ensure_repo_allowed
 from app.services.auth_service import (
     get_current_user,
     get_user_github_token,
@@ -28,6 +31,7 @@ from app.services.auth_service import (
 )
 from app.services.llm_service import review_chat
 from app.services.rate_limit_service import check_rate_limit, remaining
+from app.services.spend_service import ensure_can_spend, spend_status
 from app.services.review_service import (
     post_review_to_github,
     review_payload,
@@ -35,6 +39,7 @@ from app.services.review_service import (
     stream_review,
 )
 from app.utils.openrouter_client import LLMNotConfigured
+from app.visualizer.review_output import review_status
 
 router = APIRouter(prefix="/reviews", tags=["reviews"])
 
@@ -48,6 +53,14 @@ def _owned_repo(user: User, repo_id: int) -> Repository:
     return repo
 
 
+def _reviewable_repo(user: User, repo_id: int) -> Repository:
+    """An owned repository this deployment may review, with budget left."""
+    repo = _owned_repo(user, repo_id)
+    ensure_repo_allowed(repo)
+    ensure_can_spend(user, "review")
+    return repo
+
+
 def _owned_review(user: User, review_id: int) -> Review:
     review = Review.get_or_none((Review.id == review_id) & (Review.user == user))
     if review is None:
@@ -58,7 +71,9 @@ def _owned_review(user: User, review_id: int) -> Review:
 @router.post("", response_model=ReviewResponse, dependencies=[Depends(require_csrf)])
 async def create_review(data: ReviewRequest, user: User = Depends(get_current_user)):
     """Run a review and return the finished report."""
-    repo = _owned_repo(user, data.repo_id)
+    repo = _reviewable_repo(user, data.repo_id)
+    if data.post_to_github:
+        ensure_posting_allowed()
     check_rate_limit("review", user.id)
     token = get_user_github_token(user)
 
@@ -99,7 +114,7 @@ async def stream_review_endpoint(
     writes to someone's repository is a one-click CSRF, and EventSource cannot
     send a CSRF header. Publishing is a separate POST.
     """
-    repo = _owned_repo(user, repo_id)
+    repo = _reviewable_repo(user, repo_id)
     check_rate_limit("review", user.id)
     token = get_user_github_token(user)
 
@@ -165,6 +180,10 @@ def list_reviews(
                 "critical_issues": review.critical_issues,
                 "score": (payload.get("stats") or {}).get("score"),
                 "verdict": (payload.get("merge_readiness") or {}).get("verdict"),
+                "review_status": review_status(
+                    {"truncated": (payload.get("coverage") or {}).get("truncated")},
+                    payload.get("agent_errors"),
+                ),
                 "posted_to_github": review.posted_to_github,
                 "created_at": iso_utc(review.created_at) or "",
             }
@@ -172,9 +191,83 @@ def list_reviews(
     return items
 
 
+@router.get("/attempts")
+def list_attempts(
+    repo_id: int | None = Query(None, ge=1),
+    pr_number: int | None = Query(None, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    user: User = Depends(get_current_user),
+):
+    """Recent review attempts, including the ones that did not finish.
+
+    History lists only completed reviews. This is how the client tells a
+    review that never ran from one that was interrupted, failed or abandoned,
+    and offers a retry instead of showing nothing.
+    """
+    query = ReviewRun.select().where(ReviewRun.user == user)
+    if repo_id:
+        query = query.where(ReviewRun.repository == _owned_repo(user, repo_id))
+    if pr_number:
+        query = query.where(ReviewRun.pr_number == pr_number)
+
+    return [
+        {
+            "run_id": run.id,
+            "repo_id": run.repository_id,
+            "repo_full_name": run.repository.full_name if run.repository_id else None,
+            "pr_number": run.pr_number,
+            "head_sha": run.head_sha,
+            "status": run.status,
+            "error": run.error,
+            "review_id": run.review_id,
+            "started_at": iso_utc(run.started_at),
+            "finished_at": iso_utc(run.finished_at),
+        }
+        for run in query.order_by(ReviewRun.started_at.desc(), ReviewRun.id.desc()).limit(limit)
+    ]
+
+
+@router.get("/budget")
+def review_budget(user: User = Depends(get_current_user)):
+    """Today's spend against the caps, and whether posting is available."""
+    return {**spend_status(user), "posting_enabled": config.ALLOW_GITHUB_POSTING}
+
+
 @router.get("/{review_id}", response_model=ReviewResponse)
 def get_review(review_id: int, user: User = Depends(get_current_user)):
     return review_payload(_owned_review(user, review_id), cached=True)
+
+
+@router.get("/{review_id}/freshness")
+async def review_freshness(review_id: int, user: User = Depends(get_current_user)):
+    """Is this saved review still about what the pull request contains?
+
+    A review is of one head commit. After a new push the saved result
+    describes code that is no longer there, and must say so rather than
+    pass as current. `stale` is null when GitHub could not be asked.
+    """
+    review = _owned_review(user, review_id)
+    result = {
+        "stale": None,
+        "reviewed_head_sha": review.head_sha,
+        "current_head_sha": None,
+        "pr_state": None,
+    }
+    try:
+        token = get_user_github_token(user)
+        pr = await gh.fetch_pull_request(token, review.repo_full_name, review.pr_number)
+    except HTTPException:
+        raise
+    except gh.GitHubError as exc:
+        logger.info("Freshness check for review %s unavailable: %s", review_id, exc)
+        return result
+
+    current = (pr.get("head") or {}).get("sha")
+    result["current_head_sha"] = current
+    result["pr_state"] = "merged" if pr.get("merged") else pr.get("state")
+    if current and review.head_sha:
+        result["stale"] = current != review.head_sha
+    return result
 
 
 @router.post("/{review_id}/publish", dependencies=[Depends(require_csrf)])
@@ -189,7 +282,10 @@ async def publish_review(
     under their GitHub identity - an irreversible, outward-facing action that
     should be a deliberate click, not a side effect.
     """
+    ensure_posting_allowed()
     review = _owned_review(user, review_id)
+    if review.repository is not None:
+        ensure_repo_allowed(review.repository)
     token = get_user_github_token(user)
     result = await post_review_to_github(review, token)
     if not result["posted"]:
@@ -214,6 +310,7 @@ async def chat_about_review(data: ChatRequest, user: User = Depends(get_current_
     LLM with an attacker-writable persona, on the operator's API key.
     """
     review = _owned_review(user, data.review_id)
+    ensure_can_spend(user, "chat")
     check_rate_limit("chat", user.id)
 
     payload = review.data

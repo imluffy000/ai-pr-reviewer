@@ -41,13 +41,13 @@ def _build_database():
 
 def init_db() -> None:
     """Bind the proxy, create missing tables, and clean up orphaned jobs."""
-    from app.db.models import AgentRun, Repository, Review, SyncJob, User
+    from app.db.models import AgentRun, Repository, Review, ReviewRun, SyncJob, User
 
     database = _build_database()
     db.initialize(database)
 
     db.connect(reuse_if_open=True)
-    db.create_tables([User, Repository, SyncJob, Review, AgentRun], safe=True)
+    db.create_tables([User, Repository, SyncJob, Review, AgentRun, ReviewRun], safe=True)
 
     _apply_column_migrations()
     _reconcile_interrupted_jobs()
@@ -79,6 +79,22 @@ def _reconcile_interrupted_jobs() -> None:
             Repository.sync_status.in_(["pending", "syncing"])
         ).execute()
         logger.warning("Marked %s interrupted sync job(s) as failed on startup", stranded)
+
+    # Reviews run in-process too. A run still "running" at startup was killed
+    # by the restart; say so instead of leaving it looking alive forever.
+    from app.db.models import ReviewRun
+
+    interrupted = (
+        ReviewRun.update(
+            status="interrupted",
+            error="The server restarted before this review finished. Run it again.",
+            finished_at=utcnow(),
+        )
+        .where(ReviewRun.status == "running")
+        .execute()
+    )
+    if interrupted:
+        logger.warning("Marked %s interrupted review run(s) on startup", interrupted)
 
 
 # Columns added after the first release, as (table, column, field factory).

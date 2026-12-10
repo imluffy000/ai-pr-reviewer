@@ -1,6 +1,11 @@
 import subprocess
 from pathlib import Path
-from xml.etree import ElementTree
+
+# defusedxml, not xml.etree: the report is produced from the code under review,
+# so it is untrusted input. defusedxml refuses entity expansion (billion
+# laughs), external entities and DTD retrieval instead of evaluating them.
+from defusedxml import DefusedXmlException
+from defusedxml.ElementTree import ParseError, fromstring
 
 
 def run_spotbugs(target_dir: str) -> list[dict]:
@@ -24,12 +29,17 @@ def run_spotbugs(target_dir: str) -> list[dict]:
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return []
 
-    if not result.stdout.strip():
+    return parse_spotbugs_xml(result.stdout)
+
+
+def parse_spotbugs_xml(text: str) -> list[dict]:
+    """Turn a SpotBugs XML report into findings; [] for empty or hostile input."""
+    if not text or not text.strip():
         return []
 
     try:
-        payload = ElementTree.fromstring(result.stdout)
-    except ElementTree.ParseError:
+        payload = fromstring(text)
+    except (ParseError, DefusedXmlException):
         return []
 
     findings = []

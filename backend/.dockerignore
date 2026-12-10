@@ -1,0 +1,13 @@
+# Only app/, run.py and requirements.txt belong in the image.
+**/venv/
+**/.venv/
+**/__pycache__/
+**/*.pyc
+.env
+.env.*
+*.db
+*.db-*
+*.sqlite*
+tests/
+app/eval/reports/
+.pytest_cache/

@@ -1,0 +1,5 @@
+# Files read by Linux tools must keep LF endings even when checked out on
+# Windows with core.autocrlf=true: a CRLF shell script fails with
+# "$'\r': command not found", and `git apply` rejects a CRLF patch.
+*.sh              text eol=lf
+*.diff            text eol=lf

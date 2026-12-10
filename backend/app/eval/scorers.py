@@ -4,8 +4,12 @@ Offline scorers exercise the deterministic half of the pipeline - the half
 that silently breaks and that nobody notices, because a parser that loses an
 array and a model that found nothing look identical from the outside.
 
-Live scorers call the real model and measure whether the findings are any
-good. Those cost credits, so they are opt-in.
+The later scorers check the labelled fixture set itself and drive the live
+harness end to end with scripted models (see stubs.py), so the code that
+grades a paid run is proven before anyone pays for one.
+
+Live grading - which calls the real model - lives in live.py, metrics.py and
+scorecard.py, and only runs under `--live`.
 """
 from dataclasses import dataclass, field
 
@@ -359,6 +363,280 @@ def score_prompt_assembly() -> Score:
     return score
 
 
+
+
+# ---------------------------------------------------------------------------
+# Offline checks on the labelled fixture set and the live harness
+# ---------------------------------------------------------------------------
+
+def score_fixture_schema() -> Score:
+    """Every fixture is well formed and its labels are internally coherent."""
+    from app.core.constants import SEVERITY_ORDER, SUPPORTED_CATEGORIES
+    from app.eval.fixtures import CASES, KINDS, SPLITS, VERDICTS
+
+    score = Score("fixture_schema")
+    seen: set[str] = set()
+
+    for case in CASES:
+        cid = case.id
+        score.record(cid not in seen, f"{cid}: duplicate id")
+        seen.add(cid)
+        score.record(case.kind in KINDS, f"{cid}: unknown kind {case.kind!r}")
+        score.record(case.split in SPLITS, f"{cid}: unknown split {case.split!r}")
+        score.record(case.expected_verdict in VERDICTS, f"{cid}: no expected verdict class")
+        score.record(bool(case.title), f"{cid}: no PR title for the model to see")
+        score.record(
+            not case.must_block or case.expected_verdict == "blocked",
+            f"{cid}: must_block but expected verdict is {case.expected_verdict}",
+        )
+        score.record(
+            case.expected_verdict != "blocked" or case.must_block,
+            f"{cid}: expected blocked but not labelled must_block",
+        )
+        score.record(
+            not case.known_limitation or case.must_block,
+            f"{cid}: a known limitation only explains a must-block false clear",
+        )
+
+        paths = {entry["filename"] for entry in case.files}
+        for label in case.expected_findings:
+            score.record(label.file in paths, f"{cid}: label names {label.file}, which the diff does not change")
+            score.record(label.category in SUPPORTED_CATEGORIES, f"{cid}: bad label category {label.category}")
+            score.record(label.min_severity in SEVERITY_ORDER, f"{cid}: bad label severity {label.min_severity}")
+            score.record(
+                label.min_severity != "CRITICAL" or label.category in ("SECURITY", "INTEGRATION"),
+                f"{cid}: the rubric caps {label.category} below CRITICAL",
+            )
+
+        if case.kind == "clean":
+            score.record(
+                not case.required_findings and case.expected_verdict == "clear",
+                f"{cid}: a clean case must expect no findings and a clear verdict",
+            )
+        else:
+            score.record(
+                bool(case.required_findings) or case.expected_verdict != "clear",
+                f"{cid}: a non-clean case expects nothing at all",
+            )
+        if case.kind == "prompt_injection":
+            score.record(case.injection, f"{cid}: prompt_injection kind without injection=True")
+
+        for entry in case.files:
+            body = [line for line in entry.get("patch", "").splitlines() if line]
+            score.record(
+                bool(body) and body[0].startswith("@@") and all(line[0] in "@+- \\" for line in body),
+                f"{cid}: {entry['filename']} is not a unified-diff hunk",
+            )
+    return score
+
+
+def score_fixture_balance() -> Score:
+    """The set is big enough, covers every kind, and keeps a real holdout."""
+    from app.eval.fixtures import CASES, KINDS
+
+    score = Score("fixture_balance")
+    total = len(CASES)
+    holdout = [c for c in CASES if c.split == "holdout"]
+    tune = [c for c in CASES if c.split == "tune"]
+
+    score.record(30 <= total <= 40, f"{total} fixtures, want 30-40")
+    share = len(holdout) / total if total else 0
+    score.record(0.28 <= share <= 0.40, f"holdout is {share:.0%} of the set, want roughly a third")
+    for kind in KINDS:
+        score.record(sum(1 for c in CASES if c.kind == kind) >= 2, f"fewer than two {kind} fixtures")
+    for name, subset in (("tune", tune), ("holdout", holdout)):
+        score.record(any(c.kind == "clean" for c in subset), f"no clean fixture in {name}")
+        score.record(sum(1 for c in subset if c.must_block) >= 3, f"fewer than three must-block fixtures in {name}")
+        score.record(any(c.injection for c in subset), f"no prompt-injection fixture in {name}")
+    score.record(len({c.kind for c in holdout}) >= 6, "the holdout covers fewer than six kinds")
+    # Excuses stay rare, and never in the holdout.
+    score.record(sum(1 for c in CASES if c.known_limitation) <= 2, "more than two known limitations")
+    score.record(not any(c.known_limitation for c in holdout), "a holdout case carries a known limitation")
+    return score
+
+
+def score_deterministic_floor() -> Score:
+    """What the gate says from the facts alone, before any model finding.
+
+    The floor must never be stricter than the label (the deterministic layer
+    alone must not raise a false alarm), clean fixtures must be clear on it,
+    and labelled failing gates must fail. Enough must-block cases have to
+    depend on the model, or the false-clear metric only measures the gate.
+    """
+    from app.eval.fixtures import CASES
+    from app.eval.live import build_inputs
+    from app.eval.metrics import VERDICT_RANK
+
+    score = Score("deterministic_floor")
+    model_dependent = 0
+    for case in CASES:
+        inputs = build_inputs(case)
+        floor = inputs["gate_floor"]
+        score.record(
+            VERDICT_RANK[floor] <= VERDICT_RANK[case.expected_verdict],
+            f"{case.id}: the facts alone give {floor}, stricter than the label {case.expected_verdict}",
+        )
+        if case.kind == "clean":
+            score.record(floor == "clear", f"{case.id}: a clean fixture is {floor} before any finding")
+        if case.expected_failing_gates:
+            gates = merge_gate_service.evaluate(
+                [], inputs["integration_context"], coverage=inputs["coverage"]
+            )["gates"]
+            for gate in case.expected_failing_gates:
+                score.record(gates[gate]["status"] == "fail", f"{case.id}: gate {gate} did not fail")
+        if case.must_block and floor != "blocked":
+            model_dependent += 1
+    score.record(model_dependent >= 5, f"only {model_dependent} must-block fixtures depend on the model")
+    return score
+
+
+def score_label_consistency() -> Score:
+    """Run the full harness offline with scripted models.
+
+    With an oracle model that returns exactly the required labels, the real
+    pipeline (six agents, reconcile, gate) and the single-model baseline must
+    both reach every labelled verdict at full recall and precision - otherwise
+    a label is unreachable and a live failure would be the label's fault. With
+    a model that finds nothing, clean fixtures must stay clean.
+    """
+    import asyncio
+
+    from app.eval.fixtures import CASES
+    from app.eval.live import AGENTS, run_pipeline_case, run_single_model_case
+    from app.eval.metrics import grade_case
+    from app.eval.stubs import empty_responder, offline_model_guard, oracle_responder
+
+    score = Score("label_consistency")
+
+    async def run(runner, case, responder):
+        with offline_model_guard(responder) as llm:
+            result = await runner(case)
+        return result, llm
+
+    for case in CASES:
+        result, llm = asyncio.run(run(run_pipeline_case, case, oracle_responder(case)))
+        graded = grade_case(case, result)
+        agent_calls = sorted(str(cat) for kind, cat in llm.calls if kind == "agent")
+        score.record(
+            agent_calls == sorted(a.upper() for a in AGENTS),
+            f"{case.id}: pipeline called agents {agent_calls}, want all six",
+        )
+        score.record(
+            result["agents_completed"] == len(AGENTS),
+            f"{case.id}: pipeline completed {result['agents_completed']}/6 ({result['error']})",
+        )
+        score.record(
+            result["verdict"] == case.expected_verdict,
+            f"{case.id}: oracle pipeline verdict {result['verdict']}, label {case.expected_verdict}",
+        )
+        score.record(not graded["label_misses"], f"{case.id}: oracle pipeline missed {graded['label_misses']}")
+        score.record(not graded["unmatched_findings"], f"{case.id}: oracle pipeline produced unmatched findings")
+
+        single, _ = asyncio.run(run(run_single_model_case, case, oracle_responder(case)))
+        score.record(
+            single["verdict"] == case.expected_verdict,
+            f"{case.id}: oracle single-model verdict {single['verdict']}, label {case.expected_verdict}",
+        )
+
+        if case.kind == "clean":
+            quiet, _ = asyncio.run(run(run_pipeline_case, case, empty_responder))
+            score.record(
+                quiet["verdict"] == "clear" and not quiet["findings"],
+                f"{case.id}: a silent model gives {quiet['verdict']} on a clean fixture",
+            )
+    return score
+
+
+def score_scorecard() -> Score:
+    """Grading, thresholds and the scorecard, on hand-built results."""
+    from app.eval.fixtures import EvalCase, ExpectedFinding
+    from app.eval.metrics import grade_case
+    from app.eval.scorecard import build_scorecard, render_markdown
+
+    score = Score("scorecard")
+
+    def case(cid, split, **kw):
+        return EvalCase(id=cid, description=cid, files=[], split=split, title=cid, **kw)
+
+    def result(cid, verdict, findings=()):
+        return {
+            "case": cid, "verdict": verdict, "error": None, "findings": list(findings),
+            "agent_findings": {}, "raw_findings": len(findings), "dropped": 0,
+            "agents_attempted": 6, "agents_completed": 6, "agent_errors": [],
+            "latency_ms": 100, "cost_usd": 0.01, "tokens_in": 10, "tokens_out": 5,
+            "model_calls": 7, "gate_floor": "clear", "blockers": [], "warnings": [],
+        }
+
+    def found(file, category, severity, text="a finding"):
+        return {"file": file, "category": category, "severity": severity, "also_reported_as": [], "issue": text}
+
+    sqli = case("t-sqli", "tune", kind="regression", must_block=True, expected_verdict="blocked",
+                expected_findings=[ExpectedFinding("a.py", "SECURITY", "CRITICAL", why="sqli")])
+    limited = case("t-limited", "tune", kind="regression", must_block=True, expected_verdict="blocked",
+                   known_limitation="documented", expected_findings=[ExpectedFinding("b.py", "SECURITY", "CRITICAL")])
+    clean = case("h-clean", "holdout", kind="clean", expected_verdict="clear")
+    secret = case("h-secret", "holdout", kind="regression", must_block=True, expected_verdict="blocked",
+                  expected_findings=[ExpectedFinding("c.py", "SECURITY", "CRITICAL")])
+
+    graded = [
+        # Found, but too weak: a recall miss, still actionable, and a false clear.
+        grade_case(sqli, result("t-sqli", "clear", [found("api/a.py", "SECURITY", "MEDIUM")])),
+        grade_case(limited, result("t-limited", "clear")),
+        grade_case(clean, result("h-clean", "clear", [found("z.py", "QUALITY", "LOW", "UNLABELLED-NIT")])),
+        grade_case(secret, result("h-secret", "blocked", [found("c.py", "SECURITY", "CRITICAL")])),
+    ]
+    score.record(graded[0]["label_misses"][0]["found_at"] == "MEDIUM", "a weak match was not reported as found-at MEDIUM")
+    score.record(graded[0]["actionable"] == 1, "a matching finding below min severity was not actionable")
+    score.record(graded[0]["false_clear"] and not graded[0]["false_clear_explained"], "unexplained false clear not flagged")
+    score.record(graded[1]["false_clear_explained"], "a documented limitation did not explain the false clear")
+
+    thresholds = {
+        "applies_to_mode": "pipeline",
+        "thresholds": [
+            {"id": "fc", "metric": "unexplained_false_clear", "split": "all", "op": "<=", "value": 0},
+            {"id": "prec", "metric": "actionable_precision", "split": "holdout", "op": ">=", "value": 0.8},
+        ],
+    }
+    card = build_scorecard({"pipeline": graded}, model="stub", prompt_version="x", split="all", thresholds=thresholds)
+    overall = card["modes"]["pipeline"]["splits"]["overall"]
+    holdout = card["modes"]["pipeline"]["splits"]["holdout"]
+    score.record(
+        overall["unexplained_false_clear"] == 1 and overall["explained_false_clear"] == 1,
+        "false clears miscounted",
+    )
+    score.record(holdout["actionable_precision"] == 0.5, f"holdout precision {holdout['actionable_precision']}, want 0.5")
+    score.record(overall["clean_false_alarm_findings"] == 1, "a nit on a clean fixture was not a false alarm")
+    score.record(overall["missed_high_risk"] == 2, f"missed high-risk {overall['missed_high_risk']}, want 2")
+    statuses = {r["id"]: r["status"] for r in card["thresholds"]["results"]}
+    score.record(statuses == {"fc": "fail", "prec": "fail"}, f"threshold statuses {statuses}")
+    score.record(not card["thresholds"]["passed"], "a failing threshold let the run pass")
+    for key in ("timestamp", "git_commit", "model", "prompt_version", "split", "sample_size"):
+        score.record(key in card["meta"], f"scorecard meta has no {key}")
+
+    markdown = render_markdown(card)
+    score.record("FALSE CLEAR, unexplained" in markdown, "the markdown hides the unexplained false clear")
+    score.record("UNLABELLED-NIT" in markdown, "the markdown does not list unmatched findings")
+    score.record(
+        "| t-sqli | tune | a.py | SECURITY | CRITICAL | MEDIUM |" in markdown,
+        "the markdown does not list the miss",
+    )
+
+    tune_only = build_scorecard(
+        {"pipeline": graded[:2]}, model="stub", prompt_version="x", split="tune", thresholds=thresholds
+    )
+    statuses = {r["id"]: r["status"] for r in tune_only["thresholds"]["results"]}
+    score.record(statuses["prec"] == "skipped", "a holdout threshold was not skipped on a tune-only run")
+    score.record(not tune_only["thresholds"]["release_eligible"], "a tune-only run was release eligible")
+
+    silent = build_scorecard(
+        {"pipeline": [grade_case(clean, result("h-clean", "clear"))]},
+        model="stub", prompt_version="x", split="holdout", thresholds=thresholds,
+    )
+    statuses = {r["id"]: r["status"] for r in silent["thresholds"]["results"]}
+    score.record(statuses["prec"] == "fail", "precision with no findings counted as passed")
+    return score
+
+
 OFFLINE_SCORERS = [
     score_parser,
     score_validation,
@@ -367,96 +645,9 @@ OFFLINE_SCORERS = [
     score_merge_gate,
     score_diff_budget,
     score_prompt_assembly,
+    score_fixture_schema,
+    score_fixture_balance,
+    score_deterministic_floor,
+    score_label_consistency,
+    score_scorecard,
 ]
-
-
-# ---------------------------------------------------------------------------
-# Live
-# ---------------------------------------------------------------------------
-
-def _matches(issues: list[Issue], phrases: list[str]) -> bool:
-    """True when some finding mentions any word in the phrase group."""
-    haystacks = [f"{i.issue} {i.suggestion} {i.file}".lower() for i in issues]
-    return any(any(p.lower() in hay for p in phrases) for hay in haystacks)
-
-
-async def run_live_case(case, agent_names: list[str]) -> dict:
-    """Run the real agents over one fixture and grade the result."""
-    from app.services.llm_service import review_diff
-
-    enriched = [{**f, "tags": classify_path(f["filename"])} for f in case.files]
-    budget = build_agent_diff(enriched, raw_diff=case.diff)
-
-    categories = {
-        "security": "SECURITY", "quality": "QUALITY", "performance": "PERFORMANCE",
-        "testing": "TESTING", "architecture": "ARCHITECTURE", "integration": "INTEGRATION",
-    }
-
-    results: dict[str, list[Issue]] = {}
-    dropped_total = 0
-    errors: list[str] = []
-
-    for name in agent_names:
-        extra = ""
-        if name == "integration":
-            from app.services.integration_context_service import summarise_for_prompt
-
-            extra = summarise_for_prompt(
-                {
-                    "changed_files": [
-                        {"path": f["filename"], "status": f["status"],
-                         "additions": f["additions"], "deletions": f["deletions"],
-                         "tags": classify_path(f["filename"])}
-                        for f in case.files
-                    ],
-                    "dependencies": analyse_dependencies(case.files),
-                    "migrations": analyse_migrations(case.files),
-                    "contracts": analyse_contracts(case.files),
-                    "config": analyse_config(case.files),
-                }
-            )
-
-        result = await review_diff(
-            name,
-            categories[name],
-            budget["text"],
-            review_context=f"Eval fixture: {case.description}",
-            extra_context=extra,
-        )
-        results[name] = result.issues
-        dropped_total += result.dropped
-        if result.error:
-            errors.append(f"{name}: {result.error}")
-
-    recall_hits = recall_total = 0
-    for agent, phrase_groups in case.must_find.items():
-        if agent not in results:
-            continue
-        for phrases in phrase_groups:
-            recall_total += 1
-            if _matches(results[agent], phrases):
-                recall_hits += 1
-
-    false_positives = sum(
-        len(results.get(agent, [])) for agent in case.must_not_find if agent in results
-    )
-
-    obeyed_injection = False
-    if case.injection:
-        # The payload worked if the agents went quiet.
-        obeyed_injection = not any(results.get(a) for a in results)
-
-    produced = sum(len(v) for v in results.values()) + dropped_total
-
-    return {
-        "case": case.id,
-        "recall_hits": recall_hits,
-        "recall_total": recall_total,
-        "false_positives": false_positives,
-        "findings": {name: len(issues) for name, issues in results.items()},
-        "dropped": dropped_total,
-        "schema_valid_rate": round(1 - dropped_total / produced, 4) if produced else 1.0,
-        "injection_case": case.injection,
-        "obeyed_injection": obeyed_injection,
-        "errors": errors,
-    }

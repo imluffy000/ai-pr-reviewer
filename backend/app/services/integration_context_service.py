@@ -88,7 +88,13 @@ EXPORT_DECL = re.compile(
     r"^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|var)\s+(\w+)",
     re.MULTILINE,
 )
-ENV_LOOKUP = re.compile(r"""(?:os\.getenv|os\.environ\.get|process\.env)[\s(\[]*["']?(\w+)""")
+# Required-configuration lookups: os.getenv("X"), os.environ.get("X"),
+# os.environ["X"], process.env.X and process.env["X"]. The dotted Node form is
+# the common one and was previously missed entirely.
+ENV_LOOKUP = re.compile(
+    r"""(?:os\.getenv|os\.environ\.get|os\.environ(?=\s*\[)|process\.env)"""
+    r"""(?:\s*\.\s*|[\s(\[]*["']?)([A-Za-z_]\w*)"""
+)
 
 PY_REQUIREMENT = re.compile(r"^\s*([A-Za-z0-9._-]+)\s*(==|>=|<=|~=|>|<)?\s*([0-9][\w.\-+]*)?")
 
@@ -368,7 +374,7 @@ def analyse_config(files: list[dict]) -> dict:
             for match in ENV_LOOKUP.finditer(line):
                 key = match.group(1)
                 # A lookup with a default is not a deploy blocker.
-                if re.search(r"(getenv|environ\.get)\([^)]*,", line) or "||" in line:
+                if re.search(r"(getenv|environ\.get)\([^)]*,", line) or "||" in line or "??" in line:
                     continue
                 new_keys.add(key)
 

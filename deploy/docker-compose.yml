@@ -1,0 +1,86 @@
+# CodeArmor on one machine: Postgres, the API, and Caddy serving the frontend.
+#
+#   cd deploy
+#   cp .env.example .env     # then fill it in
+#   docker compose up -d --build
+#
+# Only Caddy publishes ports. The API is reachable only through Caddy, and the
+# database only from the API, on a network with no route to the internet.
+name: codearmor
+
+services:
+  db:
+    image: postgres:16.6-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: codearmor
+      POSTGRES_USER: codearmor
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U codearmor -d codearmor"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    shm_size: 128mb
+
+  api:
+    build:
+      context: ../backend
+    image: codearmor-api:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    # Secrets and settings. The four below are derived here so they cannot
+    # disagree with the domains Caddy serves.
+    env_file: .env
+    environment:
+      ENVIRONMENT: production
+      LOG_FORMAT: json
+      DATABASE_URL: postgresql://codearmor:${POSTGRES_PASSWORD}@db:5432/codearmor
+      FRONTEND_URL: https://${APP_DOMAIN:?set APP_DOMAIN in deploy/.env}
+      BACKEND_URL: https://${API_DOMAIN:?set API_DOMAIN in deploy/.env}
+      ALLOWED_ORIGINS: https://${APP_DOMAIN}
+      COOKIE_SECURE: "true"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [data, edge]
+    # Reviews stream for minutes; give an in-flight one time to finish
+    # before a restart kills it.
+    stop_grace_period: 30s
+
+  web:
+    build:
+      context: ../frontend
+      args:
+        VITE_API_URL: https://${API_DOMAIN}
+        VITE_FEEDBACK_URL: ${FEEDBACK_URL:-}
+    image: codearmor-web:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN}
+      API_DOMAIN: ${API_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in deploy/.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [api]
+    networks: [edge]
+
+networks:
+  # Reaches the internet: the API needs GitHub and OpenRouter.
+  edge: {}
+  # Database traffic only. `internal` means no route out of this network.
+  data:
+    internal: true
+
+volumes:
+  pgdata: {}
+  caddy_data: {}    # TLS certificates; losing this re-issues them
+  caddy_config: {}

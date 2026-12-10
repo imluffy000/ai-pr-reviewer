@@ -187,13 +187,13 @@ const DATA_TRAIL = [
     icon: FileCode2,
     stage: 'your code',
     title: 'A pull request you chose to connect',
-    body: 'Nothing is read until you ask for a review, and only in repositories you connected yourself. You pick them one at a time; there is no organisation-wide grant.',
+    body: 'Nothing is read until you ask for a review, and only in public repositories you connected yourself, one at a time. The GitHub grant is public-only: private repositories are not supported yet.',
   },
   {
     icon: Database,
     stage: 'what leaves the system',
-    title: 'The diff, to one model provider',
-    body: 'Reviewing a pull request sends its diff to an AI model provider. That is the only place your code is transmitted, and CodeArmor does not keep a copy of it.',
+    title: 'The diff, through OpenRouter to a model provider',
+    body: 'Reviewing a pull request sends its diff through OpenRouter to the AI model provider serving the configured model, once per reviewer. That is the only place your code is transmitted. CodeArmor does not store the diff itself.',
   },
   {
     icon: Scale,
@@ -204,8 +204,8 @@ const DATA_TRAIL = [
   {
     icon: ScrollText,
     stage: 'what is stored',
-    title: 'Findings, not source',
-    body: 'Your GitHub identity, the repositories you choose to connect, and the reviews you run - findings, summary and cost metadata. Access tokens are encrypted at rest, with a key held separately from the session secret.',
+    title: 'Findings, with the snippets they quote',
+    body: 'Your GitHub identity, the repositories you choose to connect, and the reviews you run - findings, summary and cost metadata. Findings quote short snippets of the code they are about, and those snippets stay in the saved review until you delete it. Access tokens are encrypted at rest, with a key held separately from the session secret.',
   },
   {
     icon: Trash2,
@@ -442,7 +442,7 @@ function FindingMock() {
 
 /* ------------------------------------------------------------------- page */
 
-export default function Landing({ onLogin }) {
+export default function Landing({ onLogin, onSample = () => {} }) {
   // The browser tries to honour a hash before React has mounted anything, so
   // a cold load of /#policies finds no such element and stays at the top.
   // Repeat the jump once the sections actually exist.
@@ -477,11 +477,22 @@ export default function Landing({ onLogin }) {
               <GithubMark size={14} />
               Sign in with GitHub
             </button>
-            <a className="btn" href="#capabilities">
-              What it checks
+            <button className="btn" onClick={() => onSample('blocked')} data-testid="sample-blocked">
+              See a sample report
               <ChevronRight size={13} strokeWidth={2} aria-hidden="true" />
-            </a>
+            </button>
           </div>
+          <p className="legend" style={{ marginTop: 'var(--sp-2)' }}>
+            No sign-in needed:{' '}
+            <button type="button" className="link-button" onClick={() => onSample('blocked')}>
+              a pull request it blocks
+            </button>{' '}
+            and{' '}
+            <button type="button" className="link-button" onClick={() => onSample('clean')} data-testid="sample-clean">
+              one it clears
+            </button>
+            , both synthetic.
+          </p>
 
           <dl className="hero__facts">
             {[
@@ -717,14 +728,15 @@ export default function Landing({ onLogin }) {
         <div className="closer__copy">
           <h2>Connect GitHub</h2>
           <p>
-            Reviewing a pull request sends its diff to an AI model provider. CodeArmor does not
-            store your code, and never approves a pull request on your behalf.
+            Reviewing a pull request sends its diff through OpenRouter to an AI model provider.
+            Saved reviews keep the short snippets their findings quote, and CodeArmor never
+            approves a pull request on your behalf.
           </p>
         </div>
 
         <ul className="closer__features">
           {[
-            'You choose which repositories it can see',
+            'Public repositories only, chosen one at a time',
             'Nothing is posted to GitHub unless you ask',
             'Revoke access and erase your data from the account menu',
           ].map((line) => (
